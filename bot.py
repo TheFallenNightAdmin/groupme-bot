@@ -7,7 +7,7 @@ from flask import Flask, request
 
 app = Flask(__name__)
 
-BOT_ID = os.environ["GROUPME_BOT_ID"]
+BOT_ID = os.environ["bfe86b078ceb8fd52deb4b4f3c"]
 ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY")  # optional
 
 history = deque(maxlen=16)  # recent chat context for the AI
