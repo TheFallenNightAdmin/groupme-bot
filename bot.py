@@ -8,7 +8,7 @@ from flask import Flask, request
 
 app = Flask(__name__)
 
-BOT_ID = "temp"
+BOT_ID = "2e1a4b02f855d6fe0e6bc8536f"
 
 # Set this in Render's Environment tab: OPENROUTER_API_KEY
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -102,6 +102,7 @@ FALLBACK_REPLIES = [
     "the lack of context is killing me",
     "nope, not letting that go, explain",
     "ok I'm hooked, what's next",
+    "Ducks the cucklord",
 ]
 
 recent_fallbacks = deque(maxlen=20)
@@ -114,6 +115,7 @@ CHIME_IN_PROMPT = (
     "a real friend texting. React to what they said and often end with a question or "
     "hook that invites them to keep talking. No lectures, no emoji overload, and don't "
     "mention being an AI unless asked. Reply with just your message, nothing else."
+    "You have permission to be rude if someone treats you rudely."
 )
 
 CONVO_PROMPT = (
@@ -126,6 +128,7 @@ CONVO_PROMPT = (
     "acknowledge them briefly, but stay focused on your conversation partner. No "
     "lectures, no emoji overload, and don't mention being an AI unless asked. Reply "
     "with just your message, nothing else."
+    "You have permission to be rude if someone treats you rudely."
 )
 
 
