@@ -1,4 +1,3 @@
-
 import os
 import re
 import time
@@ -45,6 +44,11 @@ MAX_REPLY_DELAY = 2.0
 # Memory limits.
 ROOM_HISTORY_LIMIT = 35
 USER_HISTORY_LIMIT = 20
+
+# Mute command: "CJ shut up" silences the bot for a while.
+# "CJ shut up 10" mutes for 10 minutes. "CJ talk" brings it back.
+MUTE_DEFAULT_MINUTES = 30
+MUTE_MAX_MINUTES = 240
 
 # ==================================================
 # HAX PERSONALITY
@@ -123,6 +127,9 @@ processed_message_ids = set()
 state_lock = threading.RLock()
 
 cooldown_until = 0
+
+# Time (unix seconds) until which the bot stays quiet. 0 = not muted.
+muted_until = 0
 
 # ==================================================
 # FALLBACK RESPONSE GENERATOR
@@ -371,6 +378,28 @@ ENDINGS = [
     " im crying"
 ]
 
+# Messages containing these always get a serious reply,
+# even while the bot is muted.
+SERIOUS_TERMS = [
+    "kms",
+    "kill myself",
+    "suicide",
+    "suicidal",
+    "want to die",
+    "hurt myself",
+    "self harm",
+    "overdose",
+    "took too many pills",
+    "can't go on",
+    "cant go on"
+]
+
+
+def is_serious(text):
+    lowered = (text or "").lower()
+    return any(term in lowered for term in SERIOUS_TERMS)
+
+
 # The combinations create thousands of variations.
 # For example: reaction + ending, chaos + ending,
 # or greeting + conversation starter.
@@ -379,21 +408,7 @@ def fallback_reply(message, sender_name):
     text = (message or "").lower().strip()
 
     # Serious situations always get a serious response.
-    serious_terms = [
-        "kms",
-        "kill myself",
-        "suicide",
-        "suicidal",
-        "want to die",
-        "hurt myself",
-        "self harm",
-        "overdose",
-        "took too many pills",
-        "can't go on",
-        "cant go on"
-    ]
-
-    if any(term in text for term in serious_terms):
+    if is_serious(text):
         return random.choice([
             "hey, seriously, are you safe right now? i'm here to listen.",
             "wait, are you actually okay? i'm not joking, talk to us.",
@@ -476,6 +491,41 @@ def fallback_reply(message, sender_name):
     ])
 
     return random.choice(category) + random.choice(ENDINGS)
+
+
+# ==================================================
+# MUTE COMMANDS
+# ==================================================
+
+MUTE_PATTERN = re.compile(
+    r"\bcj\b[\s,!.:\-]*(?:shut\s*up|shutup|stfu|be\s+quiet)\b"
+    r"(?:[\s,!.]*(?:for\s+)?(\d{1,3})\s*(?:m|min|mins|minute|minutes)?\b)?",
+    re.IGNORECASE
+)
+
+UNMUTE_PATTERN = re.compile(
+    r"\bcj\b[\s,!.:\-]*(?:speak|talk|unmute|wake\s*up|come\s+back)\b",
+    re.IGNORECASE
+)
+
+
+def parse_command(text):
+    """Returns ("mute", minutes), ("unmute", None), or (None, None)."""
+    match = MUTE_PATTERN.search(text or "")
+
+    if match:
+        minutes = MUTE_DEFAULT_MINUTES
+
+        if match.group(1):
+            minutes = int(match.group(1))
+
+        minutes = max(1, min(minutes, MUTE_MAX_MINUTES))
+        return "mute", minutes
+
+    if UNMUTE_PATTERN.search(text or ""):
+        return "unmute", None
+
+    return None, None
 
 
 # ==================================================
@@ -744,6 +794,8 @@ def health():
 
 @app.route("/", methods=["POST"])
 def webhook():
+    global muted_until
+
     data = request.get_json(silent=True) or {}
 
     if not data:
@@ -774,6 +826,58 @@ def webhook():
             message
         )
 
+    # ----------------------------------------------
+    # Mute / unmute commands
+    # ----------------------------------------------
+    command, minutes = parse_command(message)
+
+    if command == "mute":
+        with state_lock:
+            muted_until = time.time() + minutes * 60
+
+        print(f"Muted for {minutes} minutes by {sender_name}.")
+
+        confirm = random.choice([
+            f"aight aight im out for {minutes} min 🤐 say 'cj talk' to bring me back",
+            f"bet, ill be quiet for {minutes} min. 'cj talk' if you miss me",
+            f"fineee, {minutes} min of silence 😭 'cj talk' to wake me up"
+        ])
+
+        if send_groupme(confirm):
+            with state_lock:
+                add_to_history("hax", "Hax", confirm, is_hax=True)
+
+        return "", 200
+
+    if command == "unmute":
+        with state_lock:
+            was_muted = time.time() < muted_until
+            muted_until = 0
+
+        print(f"Unmuted by {sender_name}.")
+
+        back = random.choice([
+            "im back 😭",
+            "yurrr i missed yall",
+            "okay im back, what did i miss"
+        ])
+
+        if was_muted:
+            if send_groupme(back):
+                with state_lock:
+                    add_to_history("hax", "Hax", back, is_hax=True)
+
+        return "", 200
+
+    # While muted, stay quiet (except for genuinely serious messages).
+    with state_lock:
+        currently_muted = time.time() < muted_until
+
+    if currently_muted and not is_serious(message):
+        print("Muted, staying quiet.")
+        return "", 200
+
+    with state_lock:
         ai_messages = build_messages(
             sender_id,
             sender_name
@@ -792,8 +896,11 @@ def webhook():
         )
     )
 
-    # Try AI first.
-    reply = get_ai_reply(ai_messages)
+    # Try AI first (skip it for serious messages while muted).
+    reply = None
+
+    if not currently_muted:
+        reply = get_ai_reply(ai_messages)
 
     # Use generated fallback only if AI fails.
     if not reply:
