@@ -3,6 +3,7 @@ import re
 import time
 import random
 import threading
+import json
 import requests
 
 from datetime import datetime, timezone
@@ -93,6 +94,16 @@ TRIGGER_NAMES = [
 MUTE_DEFAULT_MINUTES = 30
 MUTE_MAX_MINUTES = 240
 
+# --------------------------------------------------
+# GROUP MODERATION (actual message deletion)
+# --------------------------------------------------
+# Set these in Render. Never put the access token in this file.
+GROUPME_ADMIN_TOKEN = os.environ.get("GROUPME_ADMIN_TOKEN", "").strip()
+MODERATOR_USER_ID = os.environ.get("MODERATOR_USER_ID", "").strip()
+MODERATION_STATE_FILE = os.environ.get("MODERATION_STATE_FILE", "moderation_state.json").strip()
+GROUPME_API_BASE = "https://api.groupme.com/v3"
+
+
 # ==================================================
 # AI PERSONALITY (only used if USE_AI is on)
 # ==================================================
@@ -136,6 +147,48 @@ processed_messages = deque(maxlen=1000)
 processed_message_ids = set()
 
 state_lock = threading.RLock()
+
+# {group_id: {user_id: nickname}}. Persisted to MODERATION_STATE_FILE.
+silenced_users = {}
+
+
+def load_moderation_state():
+    """Load silenced-member lists from the configured JSON state file."""
+    global silenced_users
+    try:
+        with open(MODERATION_STATE_FILE, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            silenced_users = {
+                str(group_id): {str(uid): str(name) for uid, name in users.items()}
+                for group_id, users in loaded.items() if isinstance(users, dict)
+            }
+        print(f"Moderation state loaded: {sum(len(v) for v in silenced_users.values())} silenced member(s).")
+    except FileNotFoundError:
+        print("No saved moderation state yet; starting with an empty silenced list.")
+    except Exception as error:
+        print("Could not load moderation state:", repr(error))
+
+
+def save_moderation_state():
+    """Atomically save moderation state. Call with state_lock held."""
+    temp_path = MODERATION_STATE_FILE + ".tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(silenced_users, handle, ensure_ascii=False, indent=2)
+        os.replace(temp_path, MODERATION_STATE_FILE)
+        return True
+    except Exception as error:
+        print("Could not save moderation state:", repr(error))
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        return False
+
+
+load_moderation_state()
 
 cooldown_until = 0
 muted_until = 0
@@ -2340,6 +2393,230 @@ def send_groupme(message):
 
 
 # ==================================================
+# GROUPME MODERATION
+# ==================================================
+
+def groupme_admin_request(method, path, **kwargs):
+    """Call GroupMe with the admin's private OAuth token in the header."""
+    if not GROUPME_ADMIN_TOKEN:
+        print("Moderation unavailable: GROUPME_ADMIN_TOKEN is not configured.")
+        return None
+
+    headers = kwargs.pop("headers", {})
+    headers["X-Access-Token"] = GROUPME_ADMIN_TOKEN
+    headers.setdefault("Accept", "application/json")
+
+    try:
+        response = requests.request(
+            method,
+            GROUPME_API_BASE + path,
+            headers=headers,
+            timeout=12,
+            **kwargs
+        )
+        if response.status_code not in (200, 201, 202, 204):
+            # Do not print request headers or token.
+            print(f"GroupMe moderation API error: {response.status_code} {response.text[:300]}")
+            return None
+        if response.status_code == 204 or not response.text.strip():
+            return {}
+        try:
+            return response.json()
+        except ValueError:
+            return {}
+    except requests.exceptions.RequestException as error:
+        print("GroupMe moderation connection error:", repr(error))
+        return None
+
+
+def delete_groupme_message(group_id, message_id):
+    """Delete a member's just-posted message using the admin account."""
+    if not group_id or not message_id:
+        print("Cannot delete silenced message: missing group_id or message_id.")
+        return False
+
+    # GroupMe's message-delete route is /conversations/{conversation_id}/messages/{message_id}.
+    # For group chats, the conversation_id is the group ID.
+    result = groupme_admin_request(
+        "DELETE",
+        f"/conversations/{group_id}/messages/{message_id}"
+    )
+    if result is None:
+        return False
+    print(f"Deleted message {message_id} from silenced member in group {group_id}.")
+    return True
+
+
+def extract_mentioned_user_ids(data):
+    """Read GroupMe mention IDs from webhook attachment payloads."""
+    found = []
+    attachments = data.get("attachments") or []
+    if isinstance(attachments, list):
+        for attachment in attachments:
+            if not isinstance(attachment, dict):
+                continue
+            if attachment.get("type") == "mentions":
+                ids = attachment.get("user_ids") or []
+                if isinstance(ids, list):
+                    found.extend(str(uid) for uid in ids if uid)
+    # Keep order while removing duplicates.
+    return list(dict.fromkeys(found))
+
+
+def fetch_group_members(group_id):
+    """Fetch roster for nickname resolution and owner protection."""
+    result = groupme_admin_request("GET", f"/groups/{group_id}")
+    if not isinstance(result, dict):
+        return None
+    group = result.get("response") if isinstance(result.get("response"), dict) else result
+    if not isinstance(group, dict):
+        return None
+    return group
+
+
+_authenticated_moderator_id = MODERATOR_USER_ID
+
+
+def get_moderator_user_id():
+    """Use an explicitly configured ID, or identify the token owner via /users/me."""
+    global _authenticated_moderator_id
+    if _authenticated_moderator_id:
+        return _authenticated_moderator_id
+    result = groupme_admin_request("GET", "/users/me")
+    if not isinstance(result, dict):
+        return ""
+    profile = result.get("response") if isinstance(result.get("response"), dict) else result
+    user_id = profile.get("id") if isinstance(profile, dict) else None
+    if user_id:
+        _authenticated_moderator_id = str(user_id)
+        print("Moderator account identified from the private GroupMe token.")
+        return _authenticated_moderator_id
+    return ""
+
+
+def resolve_moderation_target(target_text, data, group_id):
+    """Resolve one target from a GroupMe mention, numeric ID, or exact nickname."""
+    mentioned_ids = extract_mentioned_user_ids(data)
+    if len(mentioned_ids) == 1:
+        return mentioned_ids[0], (target_text or "member").strip()
+    if len(mentioned_ids) > 1:
+        return None, "Please target only one member at a time."
+
+    target = (target_text or "").strip().strip(" \t\r\n,:")
+    target = re.sub(r"^@", "", target).strip()
+    if not target:
+        return None, "Mention one member or provide their exact nickname."
+    if target.isdigit():
+        return target, target
+
+    group = fetch_group_members(group_id)
+    if not group:
+        return None, "I couldn't load the group roster to find that nickname."
+
+    members = group.get("members") or []
+    matches = []
+    target_folded = target.casefold()
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        nickname = str(member.get("nickname") or member.get("name") or "")
+        if nickname.casefold() == target_folded:
+            user_id = member.get("user_id") or member.get("id")
+            if user_id:
+                matches.append((str(user_id), nickname or target))
+
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        return None, "That nickname matches more than one member. Use an @mention instead."
+    return None, f"I couldn't find '{target}' in this group. Try an @mention or their GroupMe user ID."
+
+
+def parse_moderation_command(message):
+    """Return ('silence'|'unsilence'|'list', target) for Hax moderation commands."""
+    text = (message or "").strip()
+    if re.fullmatch(r"hax\s+(?:show\s+)?silenced", text, re.IGNORECASE):
+        return "list", None
+    match = re.match(r"^hax\s+(silence|unsilence)\s+(.+?)\s*$", text, re.IGNORECASE)
+    if match:
+        return match.group(1).lower(), match.group(2)
+    return None, None
+
+
+def handle_moderation_command(data, message, sender_id, sender_name, group_id):
+    """Only the configured moderator can change the silenced-member list."""
+    action, target_text = parse_moderation_command(message)
+    if not action:
+        return False
+
+    # Consume the command even if it came from someone unauthorized.
+    authorized_moderator_id = get_moderator_user_id()
+    if not authorized_moderator_id or str(sender_id) != authorized_moderator_id:
+        print(f"Ignored moderation command from unauthorized user {sender_id}.")
+        return True
+
+    if not GROUPME_ADMIN_TOKEN:
+        send_groupme("moderation isn't configured yet — the admin token is missing from Render.")
+        return True
+
+    if not group_id:
+        send_groupme("i couldn't identify which group this command came from 😭")
+        return True
+
+    if action == "list":
+        with state_lock:
+            entries = dict(silenced_users.get(str(group_id), {}))
+        if not entries:
+            send_groupme("nobody is silenced in this group right now.")
+        else:
+            names = [name or uid for uid, name in entries.items()]
+            send_groupme("silenced members: " + ", ".join(names)[:850])
+        return True
+
+    target_id, target_name = resolve_moderation_target(target_text, data, str(group_id))
+    if not target_id:
+        send_groupme(str(target_name))
+        return True
+
+    if target_id == authorized_moderator_id:
+        send_groupme("i can't silence the designated moderator.")
+        return True
+
+    if action == "silence":
+        with state_lock:
+            group_users = silenced_users.setdefault(str(group_id), {})
+            already_silenced = target_id in group_users
+            group_users[target_id] = str(target_name)
+            saved = save_moderation_state()
+        if not saved:
+            send_groupme("i couldn't save that moderation change. check the Render disk/state-file settings.")
+        elif already_silenced:
+            send_groupme(f"{target_name} is already silenced. new messages from them will be deleted.")
+        else:
+            send_groupme(f"{target_name} is now silenced. their new messages will be deleted automatically.")
+        print(f"{sender_name} silenced user {target_id} in group {group_id}.")
+        return True
+
+    if action == "unsilence":
+        with state_lock:
+            group_users = silenced_users.setdefault(str(group_id), {})
+            existed = group_users.pop(target_id, None) is not None
+            if not group_users:
+                silenced_users.pop(str(group_id), None)
+            saved = save_moderation_state()
+        if not saved:
+            send_groupme("i couldn't save that moderation change. check the Render disk/state-file settings.")
+        elif existed:
+            send_groupme(f"{target_name} has been unsilenced. their messages will stay up now.")
+        else:
+            send_groupme(f"{target_name} wasn't on the silenced list.")
+        print(f"{sender_name} unsilenced user {target_id} in group {group_id}.")
+        return True
+
+    return False
+
+
+# ==================================================
 # DUPLICATE MESSAGE PROTECTION
 # ==================================================
 
@@ -2391,12 +2668,23 @@ def webhook():
     sender_id = str(data.get("sender_id") or "unknown")
     sender_name = data.get("name") or "Someone"
     message_id = data.get("id")
+    group_id = str(data.get("group_id") or data.get("conversation_id") or "")
 
     with state_lock:
         if already_processed(message_id):
             print("Duplicate message ignored.")
             return "", 200
 
+        # A silenced member's message is deleted before Hax processes or replies to it.
+        is_silenced = sender_id in silenced_users.get(group_id, {})
+
+    if is_silenced:
+        deleted = delete_groupme_message(group_id, message_id)
+        if not deleted:
+            print(f"FAILED to delete message {message_id} from silenced member {sender_id}.")
+        return "", 200
+
+    with state_lock:
         add_to_history(sender_id, sender_name, message)
 
         # Remember topics so Hax can bring them up again later.
@@ -2407,7 +2695,13 @@ def webhook():
             topic_words.append((keyword_now, message_counter))
 
     # ----------------------------------------------
-    # Mute / unmute commands
+    # Admin-only member silence commands
+    # ----------------------------------------------
+    if handle_moderation_command(data, message, sender_id, sender_name, group_id):
+        return "", 200
+
+    # ----------------------------------------------
+    # Hax's own mute / unmute commands
     # ----------------------------------------------
     command, minutes = parse_command(message)
 
