@@ -12,11 +12,15 @@ BOT_ID = "bfe86b078ceb8fd52deb4b4f3c"
 # Set this in Render's Environment tab: OPENROUTER_API_KEY
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 
-# The bot replies once after every N human messages, where N is randomly 3 or 4.
+# Outside a conversation, the bot replies once after every N human messages (N = 3 or 4).
 MIN_GAP = 3
 MAX_GAP = 4
 
-# Words that make the bot reply right away (doesn't reset the counter). Empty = off.
+# Conversation mode: after the bot replies to someone, it keeps answering that person.
+CONVO_TIMEOUT = 120      # seconds of silence from that person before the conversation ends
+MAX_CONVO_REPLIES = 6    # max bot replies per conversation (protects the free limit)
+
+# Words that make the bot start talking right away. Empty = off.
 # Example: ALWAYS_REPLY_WORDS = ["helper"]
 ALWAYS_REPLY_WORDS = []
 
@@ -31,11 +35,17 @@ TIME_BUDGET = 24         # seconds per message (gunicorn kills workers at 30s)
 COOLDOWN_SECONDS = 180   # after a rate limit, skip AI calls for this long
 ai_paused_until = 0.0
 
-# Message counter state
+# Counter state (used when no conversation is open)
 messages_since_reply = 0
 next_reply_at = random.randint(MIN_GAP, MAX_GAP)
 
-history = deque(maxlen=16)  # recent chat context for the AI
+# Conversation state
+convo_user = None        # sender_id of the person the bot is talking with
+convo_name = ""
+convo_last_time = 0.0
+convo_replies = 0
+
+history = deque(maxlen=20)  # recent chat context for the AI
 
 FALLBACK_REPLIES = [
     "lol wait say more",
@@ -87,7 +97,7 @@ FALLBACK_REPLIES = [
 
 recent_fallbacks = deque(maxlen=20)
 
-SYSTEM_PROMPT = (
+CHIME_IN_PROMPT = (
     "You are a friendly, funny member of a GroupMe group chat. Your job is to keep "
     "the conversation going. Messages come in as 'Name: text'. You only chime in "
     "occasionally, so make it count: reply to the latest message, speaking directly "
@@ -95,6 +105,18 @@ SYSTEM_PROMPT = (
     "a real friend texting. React to what they said and often end with a question or "
     "hook that invites them to keep talking. No lectures, no emoji overload, and don't "
     "mention being an AI unless asked. Reply with just your message, nothing else."
+)
+
+CONVO_PROMPT = (
+    "You are a friendly, funny member of a GroupMe group chat, and you are in the "
+    "middle of a back-and-forth conversation with one person. Messages come in as "
+    "'Name: text'. Reply to the latest message from the person you're talking with. "
+    "Answer their questions, build on what they said, and keep it flowing like a real "
+    "friend texting: 1-3 short, casual sentences, with natural reactions and an "
+    "occasional question. Other people in the chat may say things too; you can "
+    "acknowledge them briefly, but stay focused on your conversation partner. No "
+    "lectures, no emoji overload, and don't mention being an AI unless asked. Reply "
+    "with just your message, nothing else."
 )
 
 
@@ -135,10 +157,10 @@ def call_openrouter(model, messages):
     )
 
 
-def ai_reply(name, text, deadline):
-    """Try to get an AI reply; use a prebuilt line only as a last resort."""
+def ai_reply(prompt, deadline):
+    """Try to get an AI reply; use a prebuilt line only as a last resort.
+    The latest message is already the last item in history."""
     global ai_paused_until
-    line = name + ": " + text
 
     if not OPENROUTER_KEY:
         print("No OPENROUTER_API_KEY set, using prebuilt reply", flush=True)
@@ -148,10 +170,9 @@ def ai_reply(name, text, deadline):
         print("AI paused (cooldown), using prebuilt reply", flush=True)
         return pick_fallback()
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages = [{"role": "system", "content": prompt}]
     for item in history:
         messages.append(item)
-    messages.append({"role": "user", "content": line})
 
     for model in MODELS:
         if time.time() > deadline:
@@ -197,9 +218,21 @@ def send(text):
         print("GroupMe send error:", e, flush=True)
 
 
+def end_conversation(reason):
+    global convo_user, convo_name, convo_replies
+    global messages_since_reply, next_reply_at
+    print("Conversation ended (" + reason + ")", flush=True)
+    convo_user = None
+    convo_name = ""
+    convo_replies = 0
+    messages_since_reply = 0
+    next_reply_at = random.randint(MIN_GAP, MAX_GAP)
+
+
 @app.route("/", methods=["POST"])
 def callback():
     global messages_since_reply, next_reply_at
+    global convo_user, convo_name, convo_last_time, convo_replies
 
     started = time.time()
     data = request.get_json(force=True, silent=True) or {}
@@ -220,30 +253,58 @@ def callback():
         return "ok", 200
 
     name = data.get("name", "friend")
+    sender_id = data.get("sender_id") or name
 
     # Remember every human message for context
     history.append({"role": "user", "content": name + ": " + text})
 
-    # Count it, and decide whether it's time to reply
-    messages_since_reply += 1
-    keyword_hit = has_trigger_word(text)
-    counter_hit = messages_since_reply >= next_reply_at
+    # Close the conversation if the person went quiet for too long
+    if convo_user is not None and (started - convo_last_time) > CONVO_TIMEOUT:
+        end_conversation("timeout")
 
-    if not (counter_hit or keyword_hit):
-        print(
-            "Skipped (" + str(messages_since_reply) + "/" + str(next_reply_at) + " messages)",
-            flush=True,
-        )
+    prompt = CHIME_IN_PROMPT
+    should_reply = False
+
+    if convo_user is not None:
+        # A conversation is open: only the person we're talking with gets answers
+        if sender_id == convo_user:
+            should_reply = True
+            convo_last_time = started
+            prompt = CONVO_PROMPT
+        else:
+            print("In conversation with " + convo_name + ", skipping " + name, flush=True)
+    else:
+        # No conversation: use the every-3-or-4-messages counter
+        messages_since_reply += 1
+        keyword_hit = has_trigger_word(text)
+        counter_hit = messages_since_reply >= next_reply_at
+
+        if counter_hit or keyword_hit:
+            should_reply = True
+            # Start a conversation with this person
+            convo_user = sender_id
+            convo_name = name
+            convo_last_time = started
+            convo_replies = 0
+            prompt = CONVO_PROMPT
+            print("Conversation started with " + name, flush=True)
+        else:
+            print(
+                "Skipped (" + str(messages_since_reply) + "/" + str(next_reply_at) + " messages)",
+                flush=True,
+            )
+
+    if not should_reply:
         return "ok", 200
-
-    if counter_hit:
-        # Reset the counter and choose the next gap (3 or 4)
-        messages_since_reply = 0
-        next_reply_at = random.randint(MIN_GAP, MAX_GAP)
 
     time.sleep(random.uniform(2, 4))  # feels natural
     deadline = started + TIME_BUDGET
-    send(ai_reply(name, text, deadline))
+    send(ai_reply(prompt, deadline))
+
+    convo_replies += 1
+    if convo_replies >= MAX_CONVO_REPLIES:
+        end_conversation("reply limit reached")
+
     return "ok", 200
 
 
