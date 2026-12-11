@@ -35,7 +35,7 @@ TRIGGER_NAMES = [
 
 # Free models, tried in order. "openrouter/free" picks an available free model for you.
 # If OPENROUTER_MODEL is set in Render, it goes first.
-MODELS = ["openrouter/free", "openai/gpt-oss-20b:free"]
+MODELS = ["openrouter/free"]
 _env_model = os.environ.get("OPENROUTER_MODEL", "").strip()
 if _env_model:
     MODELS.insert(0, _env_model)
