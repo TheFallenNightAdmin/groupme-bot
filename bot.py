@@ -9,17 +9,17 @@ app = Flask(__name__)
 
 BOT_ID = "bfe86b078ceb8fd52deb4b4f3c"
 
-# Render's Environment tab overrides the key below if you set GEMINI_API_KEY there.
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip() or "AQ.Ab8RN6IJVCEmKYLkSq2QIHx-CUIFku8PpBuphypLM5_aS5Khog"
+# Set GEMINI_API_KEY in Render's Environment tab (recommended).
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-# Models are tried in this order. If GEMINI_MODEL is set in Render, it goes first.
-MODELS = ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+# Models are tried in order. If GEMINI_MODEL is set in Render, it goes first.
+MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3-flash-preview"]
 _env_model = os.environ.get("GEMINI_MODEL", "").strip()
 if _env_model:
     MODELS.insert(0, _env_model)
-working_model = None  # remembers which model succeeded
+working_model = None
 
-history = deque(maxlen=16)  # recent chat context for the AI
+history = deque(maxlen=16)
 
 FALLBACK_REPLIES = [
     "lol wait say more",
@@ -46,24 +46,33 @@ SYSTEM_PROMPT = (
 
 
 def call_gemini(model, contents):
+    body = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": contents,
+        "generationConfig": {"maxOutputTokens": 400},
+    }
+    if GEMINI_KEY.startswith("AQ."):
+        # Google Cloud express-mode key
+        return requests.post(
+            f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent",
+            params={"key": GEMINI_KEY},
+            json=body,
+            timeout=15,
+        )
+    # Google AI Studio key (starts with AIza)
     return requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": GEMINI_KEY, "content-type": "application/json"},
-        json={
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": contents,
-            "generationConfig": {"maxOutputTokens": 400},
-        },
+        json=body,
         timeout=15,
     )
 
 
 def ai_reply(name, text):
-    """Generate a reply with Gemini; fall back to canned lines on any failure."""
     global working_model
     line = f"{name}: {text}"
     if not GEMINI_KEY:
-        print("No Gemini key set, using canned reply", flush=True)
+        print("No GEMINI_API_KEY set, using canned reply", flush=True)
         return random.choice(FALLBACK_REPLIES)
 
     contents = []
@@ -72,7 +81,6 @@ def ai_reply(name, text):
         contents.append({"role": role, "parts": [{"text": m["content"]}]})
     contents.append({"role": "user", "parts": [{"text": line}]})
 
-    # Try the model that worked last time first, then the rest
     order = ([working_model] if working_model else []) + [
         m for m in MODELS if m != working_model
     ]
@@ -95,11 +103,9 @@ def ai_reply(name, text):
             history.append({"role": "assistant", "content": reply})
             return reply
 
-        print(f"Gemini error ({model}):", r.status_code, r.text[:300], flush=True)
+        print(f"Gemini error ({model}):", r.status_code, r.text[:400], flush=True)
         if r.status_code in (400, 401, 403, 429):
-            # Key problem or rate limit: another model won't help
-            break
-        # 404 etc: this model may be retired, try the next one
+            break  # key problem or rate limit: other models won't help
 
     return random.choice(FALLBACK_REPLIES)
 
@@ -119,23 +125,17 @@ def send(text):
 @app.route("/", methods=["POST"])
 def callback():
     data = request.get_json(force=True, silent=True) or {}
-    print(
-        "Incoming:",
-        data.get("sender_type"),
-        data.get("name"),
-        data.get("text"),
-        flush=True,
-    )
+    print("Incoming:", data.get("sender_type"), data.get("name"), data.get("text"), flush=True)
 
     # Never respond to bots (including ourselves), or it would loop forever
     if data.get("sender_type") != "user":
         return "ok", 200
 
     text = (data.get("text") or "").strip()
-    if not text:  # image-only messages, etc.
+    if not text:
         return "ok", 200
 
-    time.sleep(random.uniform(1, 3))  # feels less robotic
+    time.sleep(random.uniform(1, 3))
     send(ai_reply(data.get("name", "friend"), text))
     return "ok", 200
 
