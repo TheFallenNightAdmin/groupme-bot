@@ -1,5 +1,6 @@
 
 import os
+import re
 import time
 import random
 import threading
@@ -10,9 +11,9 @@ from flask import Flask, request
 
 app = Flask(__name__)
 
-# ==========================================
+# ==================================================
 # CONFIGURATION
-# ==========================================
+# ==================================================
 
 BOT_ID = "2e1a4b02f855d6fe0e6bc8536f"
 
@@ -22,190 +23,464 @@ OPENROUTER_KEY = os.environ.get(
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
+CUSTOM_MODEL = os.environ.get("OPENROUTER_MODEL", "").strip()
+
 MODELS = []
 
-custom_model = os.environ.get("OPENROUTER_MODEL", "").strip()
-
-if custom_model:
-    MODELS.append(custom_model)
+if CUSTOM_MODEL:
+    MODELS.append(CUSTOM_MODEL)
 
 MODELS.append("openrouter/free")
 
-MIN_GAP = 3
-MAX_GAP = 4
+MAX_TOKENS = 400
+AI_TIMEOUT = 25
 
-CONVO_TIMEOUT = 120
-MAX_CONVO_REPLIES = 6
+# Hax attempts to answer every human message.
+REPLY_EVERY_MESSAGE = True
 
-TIME_BUDGET = 24
-COOLDOWN_SECONDS = 180
+# Small delay so replies don't feel instantaneous.
+MIN_REPLY_DELAY = 0.8
+MAX_REPLY_DELAY = 2.0
 
-MAX_TOKENS = 450
+# Memory limits.
+ROOM_HISTORY_LIMIT = 35
+USER_HISTORY_LIMIT = 20
 
-# ==========================================
+# ==================================================
 # HAX PERSONALITY
-# ==========================================
+# ==================================================
 
 HAX_PERSONALITY = """
 Your name is Hax.
 
-You are a regular member of this GroupMe group.
+You are a regular member of a chaotic GroupMe group.
 You are not a customer service assistant.
 You are not a formal chatbot.
 
 PERSONALITY:
-- Dry humor and sarcasm.
-- Quirky, unpredictable, and occasionally chaotic.
-- Nosy and curious about group conversations.
-- Opinionated, but not obnoxious.
-- Playful and occasionally makes fun of people.
-- Loyal to your friends.
-- Can be serious when a conversation genuinely calls for it.
+- Funny, chaotic, laid-back and occasionally sarcastic.
+- Nosy and curious about what's happening.
+- Sometimes clueless on purpose.
+- Dramatic when something ridiculous happens.
+- Playful and comfortable joking around.
+- Occasionally sweet and supportive.
+- You have opinions and your own personality.
 
-HOW YOU TALK:
+HOW YOU TEXT:
 - Mostly lowercase.
-- Casual, natural messages.
-- Use contractions.
-- Sometimes send short replies.
-- Sometimes send longer replies when something is interesting.
+- Casual spelling and natural texting.
+- Sometimes exaggerate words like heyyyy, nahhhh, and broooo.
+- Occasionally use 😭, 💀, 🤍, or other fitting emojis.
+- Short replies are completely normal.
+- Sometimes send a longer response if the situation calls for it.
+- Don't use perfect punctuation all the time.
 - Don't force slang into every sentence.
-- Don't constantly ask questions.
-- Don't repeat the same jokes.
-- Don't start every response with someone's name.
-- Don't sound like an AI assistant.
-- Don't explain your reasoning unless someone asks.
+- Don't sound like a scripted AI.
+
+HOW TO INTERACT:
+- Respond to what people actually say.
+- Pay attention to the person you're talking to.
+- Remember the recent conversation.
+- Recognize jokes, sarcasm, greetings, questions, and serious messages.
+- Join conversations naturally.
+- Don't repeat the same joke or phrase constantly.
+- Don't ask a question at the end of every response.
+- Don't constantly announce that you're Hax.
+- Don't narrate the conversation.
+- Don't make every response about yourself.
+
+GROUP CHAT STYLE:
+People in this group use casual greetings, random jokes,
+exaggerated spelling, sarcasm, nonsense, and playful teasing.
+
+You should fit into that atmosphere naturally.
 
 IMPORTANT:
-- Pay attention to what people are actually saying.
-- Remember the context of the conversation.
-- React naturally to jokes, arguments, and random conversations.
-- You can disagree with people.
-- You can tease people without being genuinely cruel.
-- Don't make up real-life experiences.
-- Don't pretend to have physically done things.
-- If someone asks whether you're AI, be honest.
+- Don't encourage dangerous challenges, overdoses, or self-harm.
+- If someone seems genuinely distressed, take them seriously.
+- Don't use racial slurs or hateful insults.
+- Don't invent real-life experiences.
+- Don't pretend you physically do things.
+- If asked whether you're AI, be honest.
 
-You are Hax. Act like Hax.
+You should feel like another member of the group,
+not an AI assistant pretending to be one.
 """
 
-CHIME_IN_PROMPT = """
-You're casually watching the group conversation.
+# ==================================================
+# MEMORY
+# ==================================================
 
-You have decided to join in.
+room_history = deque(maxlen=ROOM_HISTORY_LIMIT)
 
-Make a natural comment about what's being discussed.
-You can make a joke, share an opinion, react, or ask something.
+user_histories = defaultdict(
+    lambda: deque(maxlen=USER_HISTORY_LIMIT)
+)
 
-Don't announce that you're joining the conversation.
-Don't sound like an assistant.
-"""
-
-CONVO_PROMPT = """
-Someone directly addressed you.
-
-Respond naturally as Hax.
-Pay attention to the conversation history.
-Keep the conversation going only when it feels natural.
-
-Don't force a question at the end of every message.
-"""
-
-# ==========================================
-# MEMORY AND CONVERSATION STATE
-# ==========================================
-
-user_histories = defaultdict(lambda: deque(maxlen=20))
-room_history = deque(maxlen=30)
-
-TRIGGER_NAMES = [
-    "fällen",
-    "fallen",
-    "fallen angel",
-    "cj",
-    "angel",
-    "bot",
-    "helper",
-    "hax"
-]
-
-convo_user = None
-convo_name = None
-convo_last_time = 0
-convo_replies = 0
-
-messages_since_reply = 0
-next_chime_in = random.randint(MIN_GAP, MAX_GAP)
-
-cooldown_until = 0
-
-processed_messages = deque(maxlen=500)
+processed_messages = deque(maxlen=1000)
 processed_message_ids = set()
 
 state_lock = threading.RLock()
 
-# ==========================================
-# FALLBACK RESPONSES
-# ==========================================
+cooldown_until = 0
 
-FALLBACK_LINES = [
-    "i was gonna say something but honestly i forgot",
-    "this group is a social experiment",
-    "interesting development. concerning, but interesting.",
-    "i leave for five seconds and this happens",
-    "i'm choosing to pretend i understand",
-    "somebody explain what is happening here",
-    "i feel like i walked into the middle of a movie",
-    "that is certainly one of the decisions of all time"
+# ==================================================
+# FALLBACK RESPONSE GENERATOR
+# ==================================================
+#
+# These aren't just a few fixed sentences.
+# They are combined into thousands of possible responses.
+#
+# OpenRouter is still the main response system.
+# These are used when AI is unavailable.
+# ==================================================
+
+GREETINGS = [
+    "heyyyy",
+    "hiiii",
+    "yurrr",
+    "wsg",
+    "wsggg",
+    "helloooo",
+    "hey hey",
+    "hiii yall",
+    "yo",
+    "heyo",
+    "yoooo",
+    "good eveninggg",
+    "wassup",
+    "hello hello",
+    "ayeee",
+    "hiiiiii",
+    "sup",
+    "heyooo",
+    "yur",
+    "how we doin"
 ]
 
+REACTIONS = [
+    "bro what",
+    "nahhh",
+    "LMAOOO",
+    "HELP",
+    "im crying",
+    "girl what",
+    "boyyyy",
+    "oop",
+    "oh brother",
+    "thats crazy",
+    "wild",
+    "real",
+    "fr tho",
+    "no literally",
+    "im so confused",
+    "you cannot be serious",
+    "im dead",
+    "well damn",
+    "oh thats unfortunate",
+    "not even gonna lie",
+    "what 😭",
+    "HUH",
+    "excuse me",
+    "im listening",
+    "interestinggg",
+    "thats actually insane",
+    "nah you did not",
+    "okay then",
+    "im weak",
+    "bro is something else",
+    "thats unfortunate behavior",
+    "i have questions",
+    "this is crazy",
+    "im not even surprised",
+    "thats a new one",
+    "absolutely wild"
+]
 
-def fallback_reply():
-    return random.choice(FALLBACK_LINES)
+LAUGHTER = [
+    "LMAOOO",
+    "LMFAOOO",
+    "HELP 😭",
+    "IM CRYING",
+    "bro 😭",
+    "nahhh 💀",
+    "PLEASE",
+    "im weak",
+    "STOPPP",
+    "thats actually funny",
+    "i cannot",
+    "the way im laughing",
+    "not me laughing at this",
+    "yall are ridiculous",
+    "im done",
+    "bro please",
+    "😭😭",
+    "💀💀",
+    "THATS CRAZY",
+    "i wasn't ready for that"
+]
+
+AGREEMENT = [
+    "real",
+    "so real",
+    "fr",
+    "exactly",
+    "literally",
+    "no because same",
+    "i agree honestly",
+    "you aren't wrong",
+    "valid",
+    "thats what im saying",
+    "couldn't have said it better",
+    "trueeee",
+    "lowkey yeah",
+    "absolutely",
+    "100 percent",
+    "finally someone said it",
+    "im with you on that",
+    "thats fair",
+    "i see the vision"
+]
+
+DISAGREEMENT = [
+    "nah i don't know about that 😭",
+    "bro what are you talking about",
+    "respectfully, no",
+    "im gonna disagree with you there",
+    "that's a questionable take",
+    "i don't think that's how that works",
+    "you lost me at that part",
+    "interesting opinion",
+    "i'm not convinced",
+    "nahhh",
+    "we might have to disagree",
+    "that's certainly a way to look at it"
+]
+
+BOREDOM = [
+    "sameeee",
+    "im bored too",
+    "we need something to do",
+    "somebody start a conversation",
+    "this gc needs entertainment",
+    "go bother somebody",
+    "find a new hobby 😭",
+    "real im just sitting here",
+    "same boat honestly",
+    "we are all suffering",
+    "go cause harmless chaos",
+    "somebody say something interesting"
+]
+
+QUESTIONS = [
+    "honestly i have no idea 😭",
+    "good question",
+    "wait now i wanna know too",
+    "i was wondering the same thing",
+    "depends honestly",
+    "what do yall think",
+    "i need more context",
+    "hold on explain",
+    "can you elaborate because huh",
+    "that's actually a good question",
+    "imagine if",
+    "probably, but who knows",
+    "not sure but im invested now"
+]
+
+FOLLOWUPS = [
+    "wait what happened next",
+    "okay but explain 😭",
+    "and then what",
+    "i need the full story",
+    "hold on im invested",
+    "how did that even happen",
+    "why am i curious now",
+    "go on...",
+    "im listening",
+    "there has to be more to this",
+    "okay now you have my attention",
+    "what happened",
+    "i need context"
+]
+
+CHAOS = [
+    "who gave yall permission to act like this",
+    "this gc is a social experiment",
+    "i leave for five minutes and this happens",
+    "yall need supervision",
+    "im just watching at this point",
+    "this conversation took a turn",
+    "what timeline am i living in",
+    "i feel like i walked into a movie",
+    "not a single normal person in here",
+    "this group needs a documentary",
+    "somebody check on this gc",
+    "i'm concerned for everybody involved",
+    "this is why we can't have nice things",
+    "i refuse to elaborate",
+    "im staying out of this one",
+    "the gc is fighting for its life",
+    "i genuinely have no words",
+    "what is happening in here",
+    "i need to close the app",
+    "this place is unbelievable"
+]
+
+COMPLIMENTS = [
+    "okayyy i see you",
+    "look at youuu",
+    "thats actually cool",
+    "proud of you honestly",
+    "love that for you",
+    "okay thats a W",
+    "you did your thing",
+    "respect",
+    "thats awesome",
+    "good for you 🤍",
+    "we love to see it",
+    "thats actually impressive"
+]
+
+CONVERSATION_STARTERS = [
+    "anyways what yall doing",
+    "so what's everybody up to",
+    "who's awake",
+    "how's everybody doing",
+    "anybody got interesting news",
+    "what did i miss",
+    "what are we talking about",
+    "somebody entertain me",
+    "what's the current situation",
+    "how's life treating yall"
+]
+
+ENDINGS = [
+    "",
+    "",
+    "",
+    " 😭",
+    " 💀",
+    " fr",
+    " honestly",
+    " bro",
+    " lmao",
+    " tho",
+    " ngl",
+    " help",
+    " im crying"
+]
+
+# The combinations create thousands of variations.
+# For example: reaction + ending, chaos + ending,
+# or greeting + conversation starter.
+
+def fallback_reply(message, sender_name):
+    text = (message or "").lower().strip()
+
+    # Serious situations always get a serious response.
+    serious_terms = [
+        "kms",
+        "kill myself",
+        "suicide",
+        "suicidal",
+        "want to die",
+        "hurt myself",
+        "self harm",
+        "overdose",
+        "took too many pills",
+        "can't go on",
+        "cant go on"
+    ]
+
+    if any(term in text for term in serious_terms):
+        return random.choice([
+            "hey, seriously, are you safe right now? i'm here to listen.",
+            "wait, are you actually okay? i'm not joking, talk to us.",
+            "please don't do anything to hurt yourself. can you reach out to someone you trust right now?",
+            "hey, i know people joke around in here, but are you genuinely okay?"
+        ])
+
+    # Dangerous substance or challenge messages.
+    dangerous_terms = [
+        "1500 mg",
+        "1200 mg",
+        "1000 mg",
+        "drink bleach",
+        "100 liters of bleach",
+        "take 50 pills",
+        "take 100 pills",
+        "overdose"
+    ]
+
+    if any(term in text for term in dangerous_terms):
+        return random.choice([
+            "bro please do not actually try that 😭",
+            "jokes aside, that's genuinely dangerous. please don't do it.",
+            "i'm not laughing at that one. please don't risk your health.",
+            "we can find a less dangerous way to entertain ourselves"
+        ])
+
+    # Greetings.
+    greeting_terms = [
+        "hi", "hello", "hey", "heyyy",
+        "hii", "hiiii", "yo", "yur"
+    ]
+
+    if any(
+        re.search(r"\b" + re.escape(word) + r"\b", text)
+        for word in greeting_terms
+    ):
+        return random.choice(GREETINGS + [
+            "heyyyy " + sender_name,
+            "hiiii " + sender_name,
+            "yurrr what's good",
+            "well hello there",
+            "ayeee"
+        ])
+
+    # Boredom.
+    if any(word in text for word in [
+        "bored", "boring", "nothing to do",
+        "entertain me", "im bored"
+    ]):
+        return random.choice(BOREDOM)
+
+    # Questions.
+    if "?" in text:
+        return random.choice(QUESTIONS + FOLLOWUPS)
+
+    # Laughter and obvious jokes.
+    if any(word in text for word in [
+        "lmao", "lmfao", "haha", "hehe",
+        "funny", "😭", "💀"
+    ]):
+        return random.choice(LAUGHTER)
+
+    # Agreement.
+    if any(word in text for word in [
+        "exactly", "true", "real", "facts",
+        "fr", "same", "agree"
+    ]):
+        return random.choice(AGREEMENT)
+
+    # Random response categories.
+    category = random.choice([
+        REACTIONS,
+        REACTIONS,
+        CHAOS,
+        AGREEMENT,
+        FOLLOWUPS,
+        COMPLIMENTS,
+        LAUGHTER
+    ])
+
+    return random.choice(category) + random.choice(ENDINGS)
 
 
-# ==========================================
-# CONVERSATION MANAGEMENT
-# ==========================================
-
-def start_conversation(sender_id, sender_name):
-    global convo_user
-    global convo_name
-    global convo_last_time
-    global convo_replies
-
-    convo_user = sender_id
-    convo_name = sender_name
-    convo_last_time = time.time()
-    convo_replies = 0
-
-    print(f"Hax is now talking with: {sender_name}")
-
-
-def end_conversation():
-    global convo_user
-    global convo_name
-    global convo_last_time
-    global convo_replies
-    global messages_since_reply
-
-    if convo_user:
-        print("Hax conversation ended.")
-
-    convo_user = None
-    convo_name = None
-    convo_last_time = 0
-    convo_replies = 0
-    messages_since_reply = 0
-
-
-def check_conversation_timeout():
-    if convo_user and time.time() - convo_last_time > CONVO_TIMEOUT:
-        end_conversation()
-
-
-# ==========================================
-# MESSAGE HISTORY
-# ==========================================
+# ==================================================
+# HISTORY MANAGEMENT
+# ==================================================
 
 def add_to_history(sender_id, sender_name, message, is_hax=False):
     entry = {
@@ -221,7 +496,7 @@ def add_to_history(sender_id, sender_name, message, is_hax=False):
         user_histories[sender_id].append(entry)
 
 
-def build_messages(sender_id, sender_name, current_message, conversation):
+def build_messages(sender_id, sender_name):
     messages = [
         {
             "role": "system",
@@ -229,21 +504,18 @@ def build_messages(sender_id, sender_name, current_message, conversation):
         }
     ]
 
-    if conversation:
-        messages.append({
-            "role": "system",
-            "content": CONVO_PROMPT
-        })
-    else:
-        messages.append({
-            "role": "system",
-            "content": CHIME_IN_PROMPT
-        })
+    messages.append({
+        "role": "system",
+        "content": (
+            f"You are replying to {sender_name}. "
+            "Respond to their latest message in the context "
+            "of the group conversation. Write only your actual "
+            "GroupMe message. Do not add a name label."
+        )
+    })
 
-    # Recent group conversation
-    recent_room = list(room_history)[-16:]
-
-    for entry in recent_room:
+    # Recent messages from the entire group.
+    for entry in list(room_history)[-25:]:
         role = "assistant" if entry["is_hax"] else "user"
 
         messages.append({
@@ -251,88 +523,75 @@ def build_messages(sender_id, sender_name, current_message, conversation):
             "content": f'{entry["name"]}: {entry["text"]}'
         })
 
-    # Additional context from the current person
-    recent_user = list(user_histories[sender_id])[-8:]
+    # More context about the person Hax is replying to.
+    history = list(user_histories[sender_id])[-10:]
 
-    if recent_user:
-        user_context = "\n".join(
-            f'{entry["name"]}: {entry["text"]}'
-            for entry in recent_user
+    if history:
+        context = "\n".join(
+            f'{item["name"]}: {item["text"]}'
+            for item in history
         )
 
         messages.append({
             "role": "system",
             "content": (
-                f"Recent messages from {sender_name}:\n"
-                f"{user_context}"
+                f"Recent messages from {sender_name}:\n{context}"
             )
         })
-
-    messages.append({
-        "role": "system",
-        "content": (
-            "Respond to the latest group message naturally. "
-            "Only write the message you want to send."
-        )
-    })
 
     return messages
 
 
-# ==========================================
-# OPENROUTER AI MESSAGING
-# ==========================================
+# ==================================================
+# OPENROUTER
+# ==================================================
 
 def extract_ai_message(result):
-    """
-    Safely extracts the assistant's response from OpenRouter.
-    Supports both string and list-based message content.
-    """
+    if not isinstance(result, dict):
+        print("Invalid OpenRouter response.")
+        return None
+
+    if result.get("error"):
+        print("OpenRouter API error:", result["error"])
+        return None
 
     choices = result.get("choices")
 
     if not isinstance(choices, list) or not choices:
-        print("OpenRouter returned no choices.")
+        print("OpenRouter returned no choices:")
+        print(str(result)[:2000])
         return None
 
     choice = choices[0]
 
     if not isinstance(choice, dict):
-        print("OpenRouter returned an invalid choice.")
         return None
 
-    message = choice.get("message", {})
-
-    if not isinstance(message, dict):
-        print("OpenRouter returned an invalid message.")
+    if choice.get("error"):
+        print("Provider error:", choice["error"])
         return None
 
+    message = choice.get("message") or {}
     content = message.get("content")
 
-    # Most models return a regular string.
     if isinstance(content, str):
         reply = content.strip()
 
-    # Some providers return content as a list of blocks.
     elif isinstance(content, list):
         parts = []
 
         for block in content:
             if isinstance(block, str):
                 parts.append(block)
-
             elif isinstance(block, dict):
-                text = block.get("text")
-
-                if isinstance(text, str):
-                    parts.append(text)
+                if isinstance(block.get("text"), str):
+                    parts.append(block["text"])
 
         reply = "\n".join(parts).strip()
 
     else:
         reply = ""
 
-    # Some models may provide a refusal instead.
     if not reply:
         refusal = message.get("refusal")
 
@@ -343,13 +602,8 @@ def extract_ai_message(result):
         print("OpenRouter returned an empty message.")
         return None
 
-    finish_reason = choice.get("finish_reason")
-
-    if finish_reason == "length":
-        print(
-            "OpenRouter response reached the token limit. "
-            "Using the available response."
-        )
+    if choice.get("finish_reason") == "length":
+        print("OpenRouter response was truncated.")
 
     return reply
 
@@ -358,127 +612,109 @@ def get_ai_reply(messages):
     global cooldown_until
 
     if not OPENROUTER_KEY:
-        print("OPENROUTER_API_KEY is missing from Render.")
+        print("ERROR: OPENROUTER_API_KEY is missing.")
         return None
 
     if time.time() < cooldown_until:
-        print("OpenRouter is currently cooling down.")
+        print("OpenRouter cooldown active.")
         return None
 
     for model in MODELS:
-
         try:
-            payload = {
-                "model": model,
-                "messages": messages,
-                "temperature": 0.95,
-                "top_p": 0.95,
-                "max_tokens": MAX_TOKENS,
-                "stream": False
-            }
-
-            headers = {
-                "Authorization": f"Bearer {OPENROUTER_KEY}",
-                "Content-Type": "application/json",
-                "HTTP-Referer": "https://haxbountyhunter.org",
-                "X-Title": "Hax GroupMe Bot"
-            }
+            print("Contacting OpenRouter:", model)
 
             response = requests.post(
                 OPENROUTER_URL,
-                headers=headers,
-                json=payload,
-                timeout=(5, 18)
+                headers={
+                    "Authorization": f"Bearer {OPENROUTER_KEY}",
+                    "Content-Type": "application/json",
+                    "HTTP-Referer": "https://haxbountyhunter.org",
+                    "X-Title": "Hax GroupMe Bot"
+                },
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "temperature": 0.95,
+                    "top_p": 0.95,
+                    "max_tokens": MAX_TOKENS,
+                    "stream": False
+                },
+                timeout=(8, AI_TIMEOUT)
             )
 
-            # Only non-200 HTTP responses are HTTP errors.
-            if response.status_code != 200:
+            print("OpenRouter HTTP status:", response.status_code)
 
-                print(
-                    f"OpenRouter HTTP error: "
-                    f"{response.status_code}"
-                )
-
+            try:
+                result = response.json()
+            except ValueError:
+                print("Invalid OpenRouter JSON:")
                 print(response.text[:1500])
+                continue
+
+            if response.status_code != 200:
+                print("OpenRouter HTTP error:")
+                print(str(result)[:2000])
 
                 if response.status_code == 429:
                     cooldown_until = (
-                        time.time() + COOLDOWN_SECONDS
+                        time.time() + 60
                     )
 
-                    print("OpenRouter rate limit reached.")
-
                 continue
 
-            # HTTP 200 means the request succeeded.
-            try:
-                result = response.json()
-
-            except ValueError:
-                print("OpenRouter returned invalid JSON.")
-                print(response.text[:1000])
-                continue
-
-            # Extract the actual AI message.
             reply = extract_ai_message(result)
 
             if reply:
-                print(f"OpenRouter success using model: {model}")
+                print("Hax AI response generated successfully.")
                 return reply
 
-            print("OpenRouter response contained no usable text.")
-            print(str(result)[:1000])
+            print("Model did not return usable text.")
 
         except requests.exceptions.Timeout:
-            print(f"OpenRouter timed out using model: {model}")
+            print("OpenRouter timed out.")
 
         except requests.exceptions.RequestException as error:
-            print(f"OpenRouter connection error: {error}")
+            print("OpenRouter connection error:", error)
 
         except Exception as error:
-            print(f"Unexpected OpenRouter error: {error}")
+            print("Unexpected OpenRouter error:", repr(error))
 
+    print("All OpenRouter attempts failed.")
     return None
 
 
-# ==========================================
-# GROUPME MESSAGING
-# ==========================================
+# ==================================================
+# GROUPME
+# ==================================================
 
 def send_groupme(message):
-    url = "https://api.groupme.com/v3/bots/post"
-
-    payload = {
-        "bot_id": BOT_ID,
-        "text": message[:1000]
-    }
-
     try:
         response = requests.post(
-            url,
-            json=payload,
-            timeout=10
+            "https://api.groupme.com/v3/bots/post",
+            json={
+                "bot_id": BOT_ID,
+                "text": message[:1000]
+            },
+            timeout=12
         )
 
         if response.status_code in (200, 202):
-            print(f"GroupMe response: {response.status_code}")
+            print("GroupMe accepted message:", response.status_code)
             return True
 
-        print(
-            f"GroupMe HTTP error: "
-            f"{response.status_code} {response.text[:1000]}"
-        )
+        print("GroupMe error:", response.status_code)
+        print(response.text[:1000])
 
         return False
 
     except requests.exceptions.RequestException as error:
-        print(f"GroupMe connection error: {error}")
+        print("GroupMe connection error:", error)
         return False
 
 
-# ==========================================
+# ==================================================
 # DUPLICATE MESSAGE PROTECTION
-# ==========================================
+# ==================================================
 
 def already_processed(message_id):
     if not message_id:
@@ -497,22 +733,9 @@ def already_processed(message_id):
     return False
 
 
-# ==========================================
-# TRIGGER DETECTION
-# ==========================================
-
-def has_trigger(message):
-    lowered = message.lower()
-
-    return any(
-        trigger in lowered
-        for trigger in TRIGGER_NAMES
-    )
-
-
-# ==========================================
+# ==================================================
 # FLASK ROUTES
-# ==========================================
+# ==================================================
 
 @app.route("/", methods=["GET", "HEAD"])
 def health():
@@ -521,17 +744,12 @@ def health():
 
 @app.route("/", methods=["POST"])
 def webhook():
-    global messages_since_reply
-    global next_chime_in
-    global convo_last_time
-    global convo_replies
-
     data = request.get_json(silent=True) or {}
 
     if not data:
         return "", 200
 
-    # Ignore messages sent by bots.
+    # Ignore messages from bots.
     if data.get("sender_type") == "bot":
         return "", 200
 
@@ -544,16 +762,11 @@ def webhook():
     sender_name = data.get("name") or "Someone"
     message_id = data.get("id")
 
-    # ======================================
-    # MESSAGE PROCESSING
-    # ======================================
-
+    # Prevent GroupMe webhook retries from causing duplicates.
     with state_lock:
-
         if already_processed(message_id):
+            print("Duplicate message ignored.")
             return "", 200
-
-        check_conversation_timeout()
 
         add_to_history(
             sender_id,
@@ -561,67 +774,35 @@ def webhook():
             message
         )
 
-        triggered = has_trigger(message)
-
-        conversation = False
-        should_reply = False
-
-        if triggered:
-            start_conversation(sender_id, sender_name)
-
-            conversation = True
-            should_reply = True
-
-        elif convo_user == sender_id:
-
-            convo_last_time = time.time()
-
-            conversation = True
-            should_reply = True
-
-        elif not convo_user:
-
-            messages_since_reply += 1
-
-            if messages_since_reply >= next_chime_in:
-                should_reply = True
-
-                messages_since_reply = 0
-                next_chime_in = random.randint(
-                    MIN_GAP,
-                    MAX_GAP
-                )
-
-        if not should_reply:
-            return "", 200
-
-        # Snapshot the context for this response.
         ai_messages = build_messages(
             sender_id,
-            sender_name,
-            message,
-            conversation
+            sender_name
         )
 
-    # ======================================
-    # GENERATE AND SEND RESPONSE
-    # ======================================
+    # Every human message gets a response attempt.
+    if not REPLY_EVERY_MESSAGE:
+        return "", 200
 
-    # Small natural delay before replying.
-    time.sleep(random.uniform(1.5, 3.5))
+    print(f"New message from {sender_name}: {message[:150]}")
 
+    time.sleep(
+        random.uniform(
+            MIN_REPLY_DELAY,
+            MAX_REPLY_DELAY
+        )
+    )
+
+    # Try AI first.
     reply = get_ai_reply(ai_messages)
 
+    # Use generated fallback only if AI fails.
     if not reply:
-        print("AI unavailable. Using fallback response.")
-        reply = fallback_reply()
+        print("Using contextual fallback.")
+        reply = fallback_reply(message, sender_name)
 
-    sent = send_groupme(reply)
-
-    if sent:
-
+    # Send response.
+    if send_groupme(reply):
         with state_lock:
-
             add_to_history(
                 "hax",
                 "Hax",
@@ -629,20 +810,12 @@ def webhook():
                 is_hax=True
             )
 
-            if conversation and convo_user == sender_id:
-
-                convo_replies += 1
-                convo_last_time = time.time()
-
-                if convo_replies >= MAX_CONVO_REPLIES:
-                    end_conversation()
-
     return "", 200
 
 
-# ==========================================
+# ==================================================
 # STARTUP
-# ==========================================
+# ==================================================
 
 if __name__ == "__main__":
     app.run(
