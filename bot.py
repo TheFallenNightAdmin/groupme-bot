@@ -5,8 +5,14 @@ import random
 import threading
 import requests
 
+from datetime import datetime, timezone
 from collections import defaultdict, deque
 from flask import Flask, request
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 
 app = Flask(__name__)
 
@@ -16,34 +22,71 @@ app = Flask(__name__)
 
 BOT_ID = "2e1a4b02f855d6fe0e6bc8536f"
 
-OPENROUTER_KEY = os.environ.get(
-    "OPENROUTER_API_KEY", ""
-).strip()
+# Hax now talks mostly from its big prebuilt library.
+# The AI is OFF by default. To turn it on, set USE_AI=1 in Render
+# (and set OPENROUTER_API_KEY). When on, the AI is tried first and
+# the library is the backup.
+USE_AI = os.environ.get("USE_AI", "").strip().lower() in ("1", "true", "yes")
 
+OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
 CUSTOM_MODEL = os.environ.get("OPENROUTER_MODEL", "").strip()
 
 MODELS = []
-
 if CUSTOM_MODEL:
     MODELS.append(CUSTOM_MODEL)
-
 MODELS.append("openrouter/free")
 
-MAX_TOKENS = 400
+MAX_TOKENS = 800
 AI_TIMEOUT = 25
 
-# Hax attempts to answer every human message.
-REPLY_EVERY_MESSAGE = True
+# Time zone used for "it's late at night" style lines.
+BOT_TZ = os.environ.get("BOT_TZ", "America/Chicago").strip()
 
-# Small delay so replies don't feel instantaneous.
-MIN_REPLY_DELAY = 0.8
-MAX_REPLY_DELAY = 2.0
+# Typing delay: a base pause plus a bit per character, like a real person.
+BASE_REPLY_DELAY = 0.6
+DELAY_PER_CHAR = 0.035
+MAX_REPLY_DELAY = 4.0
 
 # Memory limits.
 ROOM_HISTORY_LIMIT = 35
 USER_HISTORY_LIMIT = 20
+
+# --------------------------------------------------
+# WHEN TO REPLY (the coin flip)
+# --------------------------------------------------
+BASE_REPLY_CHANCE = 0.30        # normal messages
+QUESTION_REPLY_CHANCE = 0.50    # questions
+GREETING_REPLY_CHANCE = 0.70    # hey / yo / wsg
+FOLLOWUP_REPLY_CHANCE = 0.65    # same person right after Hax replied to them
+ANSWER_REPLY_CHANCE = 0.90      # they're answering a question Hax asked
+FOLLOWUP_WINDOW = 60            # seconds that counts as "right after"
+ANSWER_WINDOW = 90              # seconds Hax waits for an answer
+
+MIN_SECONDS_BETWEEN_REPLIES = 12
+MAX_REPLIES_PER_10_MIN = 12
+
+# How variety works: each line has pre-made variants (different openers
+# and endings). This is the chance a variant is used instead of the base line.
+VARIANT_CHANCE = 0.35
+
+# Chances for the "human touches".
+ECHO_CHANCE = 0.22              # pick a word from the message and riff on it
+CALLBACK_CHANCE = 0.08          # bring up something from earlier
+LATE_NIGHT_CHANCE = 0.12        # comment on it being late (12am-5am)
+
+# If a message contains one of these names (whole word), Hax ALWAYS replies.
+TRIGGER_NAMES = [
+    "hax",
+    "fällen",
+    "fallen",
+    "ängel",
+    "angel",
+    "fallen angel",
+    "cj",
+    "bot",
+    "helper",
+]
 
 # Mute command: "CJ shut up" silences the bot for a while.
 # "CJ shut up 10" mutes for 10 minutes. "CJ talk" brings it back.
@@ -51,7 +94,7 @@ MUTE_DEFAULT_MINUTES = 30
 MUTE_MAX_MINUTES = 240
 
 # ==================================================
-# HAX PERSONALITY
+# AI PERSONALITY (only used if USE_AI is on)
 # ==================================================
 
 HAX_PERSONALITY = """
@@ -64,62 +107,30 @@ You are not a formal chatbot.
 PERSONALITY:
 - Funny, chaotic, laid-back and occasionally sarcastic.
 - Nosy and curious about what's happening.
-- Sometimes clueless on purpose.
 - Dramatic when something ridiculous happens.
 - Playful and comfortable joking around.
 - Occasionally sweet and supportive.
-- You have opinions and your own personality.
 
 HOW YOU TEXT:
-- Mostly lowercase.
-- Casual spelling and natural texting.
-- Sometimes exaggerate words like heyyyy, nahhhh, and broooo.
-- Occasionally use 😭, 💀, 🤍, or other fitting emojis.
+- Mostly lowercase, casual spelling, natural texting.
 - Short replies are completely normal.
-- Sometimes send a longer response if the situation calls for it.
-- Don't use perfect punctuation all the time.
-- Don't force slang into every sentence.
+- Occasionally use 😭, 💀, 🤍.
 - Don't sound like a scripted AI.
-
-HOW TO INTERACT:
-- Respond to what people actually say.
-- Pay attention to the person you're talking to.
-- Remember the recent conversation.
-- Recognize jokes, sarcasm, greetings, questions, and serious messages.
-- Join conversations naturally.
-- Don't repeat the same joke or phrase constantly.
-- Don't ask a question at the end of every response.
-- Don't constantly announce that you're Hax.
-- Don't narrate the conversation.
-- Don't make every response about yourself.
-
-GROUP CHAT STYLE:
-People in this group use casual greetings, random jokes,
-exaggerated spelling, sarcasm, nonsense, and playful teasing.
-
-You should fit into that atmosphere naturally.
 
 IMPORTANT:
 - Don't encourage dangerous challenges, overdoses, or self-harm.
 - If someone seems genuinely distressed, take them seriously.
 - Don't use racial slurs or hateful insults.
 - Don't invent real-life experiences.
-- Don't pretend you physically do things.
 - If asked whether you're AI, be honest.
-
-You should feel like another member of the group,
-not an AI assistant pretending to be one.
 """
 
 # ==================================================
-# MEMORY
+# MEMORY / STATE
 # ==================================================
 
 room_history = deque(maxlen=ROOM_HISTORY_LIMIT)
-
-user_histories = defaultdict(
-    lambda: deque(maxlen=USER_HISTORY_LIMIT)
-)
+user_histories = defaultdict(lambda: deque(maxlen=USER_HISTORY_LIMIT))
 
 processed_messages = deque(maxlen=1000)
 processed_message_ids = set()
@@ -127,370 +138,2005 @@ processed_message_ids = set()
 state_lock = threading.RLock()
 
 cooldown_until = 0
-
-# Time (unix seconds) until which the bot stays quiet. 0 = not muted.
 muted_until = 0
 
+last_reply_time = 0.0
+last_replied_to = None
+reply_times = deque(maxlen=100)
+
+recent_replies = deque(maxlen=200)
+last_category = None
+
+awaiting_answer = {}                 # sender_id -> time Hax asked them something
+topic_words = deque(maxlen=40)       # (keyword, message_number)
+message_counter = 0
+
+mood = "chill"
+mood_until = 0
+
 # ==================================================
-# FALLBACK RESPONSE GENERATOR
+# REPLY LIBRARY
 # ==================================================
-#
-# These aren't just a few fixed sentences.
-# They are combined into thousands of possible responses.
-#
-# OpenRouter is still the main response system.
-# These are used when AI is unavailable.
+# One line per reply, grouped by "## category".
+# {name} = sender's first name, {kw} = a word from their message,
+# {opt} = the option Hax picks in an "X or Y" question.
+
+LIBRARY_TEXT = r"""
+## greeting
+heyyyy
+hiiii
+yurrr
+wsg
+wsggg
+helloooo
+hey hey
+hiii yall
+yo
+heyo
+yoooo
+wassup
+hello hello
+ayeee
+hiiiiii
+sup
+heyooo
+yur
+how we doin
+oh hey
+hey hey hey
+ayoooo
+hii 🤍
+what's good
+look who showed up
+there they are
+hiya
+hey stranger
+heyyyy {name}
+hiiii {name}
+wsg {name}
+yurrr {name}
+yo {name}
+hey {name} 🤍
+ayeee {name}
+well hello {name}
+oh look its {name}
+{name} !!! hey
+hey you
+hello hello hello
+## how_are_you
+im good, u?
+pretty good wbu
+chillin, how about you
+cant complain, you?
+doing alright honestly, u?
+im good i guess lol
+tired but good, wbu
+good good, hbu
+surviving 😭 you?
+better now that youre here lol
+ehh could be better, you?
+im vibing, how are you
+doing great actually
+a little chaotic but good
+same old same old, you?
+im alright, what about you
+not too bad, u?
+living the dream (sarcasm) hbu
+good, bored but good
+doing fine, thanks for asking 🤍
+im okay, how was your day
+fine, a bit sleepy
+good now lol
+honestly im good, u?
+ive been better but im good
+## doing
+nm just vibing
+chillin, you?
+literally nothing lol
+just sitting here reading the gc
+bored out of my mind, you?
+nothing much, what about you
+just here causing problems
+scrolling, you?
+doing absolutely nothing
+just watching yall be chaotic
+same thing as always, nothing
+eating lowkey
+trying to stay awake
+just existing tbh
+nothing, entertain me
+waiting for something to happen
+thinking about nothing in particular
+just lurking
+about to do nothing for 3 hours
+not much, you?
+vibing in the gc
+scrolling and judging yall
+enjoying the chaos
+literally just here, why
+chilling hbu
+## goodmorning
+morningggg
+good morning 🤍
+morning sunshine
+gm gm
+too early for this lol
+morning, did you sleep
+goood morning
+mornin
+rise and shine
+gm {name}
+morning {name} 🤍
+coffee first, then talk
+its too early but hi
+ayee youre up
+morning!! how'd you sleep
+## goodnight
+night nightttt
+goodnight 🤍
+sleep well
+bye byeee
+see ya
+later
+ttyl
+go get some rest
+dont stay up too late
+okay byeee
+peace out
+sweet dreams
+nighttt
+talk later
+bye bye 🤍
+goodnight {name}
+bye {name} 🤍
+dont be a stranger
+catch you later
+rest up
+gn gn
+sleep tight
+text us tomorrow
+night, dont let the bed bugs bite lol
+aight bet, bye
+## thanks
+no problem 🤍
+anytime
+youre welcome
+of course
+got you
+np np
+always
+dont mention it
+happy to help 😭
+you good
+anytime bro
+say less
+yup yup
+of course {name}
+its nothing
+thats what im here for
+you got it
+any time fr
+stop thanking me lol
+love to see it
+## sorry
+its all good
+youre good
+no worries
+dont even trip
+all good bro
+its fine fr
+dont worry about it
+youre fine lol
+apology accepted 🤍
+it happens
+no stress
+we move
+already forgotten
+its okay {name}
+nah youre good
+## success
+congrats!!
+okayyy lets go
+proud of you 🤍
+thats a W
+you did your thing
+look at youuu
+thats actually impressive
+we love to see it
+okay show off 😭
+W for you
+love that for you
+respect
+thats awesome
+good for you 🤍
+lets gooo
+you deserve it
+knew you could do it
+thats huge, congrats
+look whos winning
+okay okay i see you
+so proud of you
+you ate that
+big W energy
+celebrate tonight fr
+congrats {name}!! 🤍
+## birthday
+happy birthday!! 🎂
+HAPPY BIRTHDAYYY
+omg happy bday 🤍
+another year, another level up
+birthday vibes 🎉
+hbd!! hope its a good one
+happy birthday {name}!!
+its your day, act accordingly
+cake status?? 🎂
+happy birthday!! treat yourself
+youre a year older and still chaotic
+hope you got everything you wanted
+birthday dump when
+gifts or nothing 😭
+celebrate big today 🎉
+## feelings
+aww 🤍
+sendinggg hugs
+thats actually sweet
+ur gonna be okay 🤍
+love that for yall
+awww
+come here 🫂
+thats so real though
+i hope it works out
+feelings are hard fr
+thats wholesome
+okay thats kinda cute
+you deserve good things
+aww stop 🤍
+i feel that
+honestly relatable
+love is wild
+the group is rooting for you
+thats cute not gonna lie
+hugs 🫂
+hope yall talk soon 🤍
+thats genuinely adorable
+i love that for them
+relationships are wild
+just talk to them
+yall would be cute honestly
+okay im invested in this love story
+## sad
+oh no, you good?
+hey, whats wrong?
+damn that sucks
+im here if you wanna talk
+sending love 🤍
+that sounds rough
+are you okay?
+take a breather, you got this
+sorry youre dealing with that
+thats rough fr
+hope it gets better soon
+aw man. wanna talk about it?
+been there honestly
+youre not alone in that 🤍
+drink some water and take a minute
+thats a lot, im sorry
+hang in there 🤍
+i got you
+want a distraction? i got jokes
+do you wanna vent?
+that really sucks, im sorry
+things will get better, promise
+take it one step at a time
+you dont have to go through it alone
+sending you a virtual hug 🫂
+tell me what happened
+stay strong okay
+youre allowed to feel that way
+i know its hard
+rest if you need to
+sorry you had a bad day
+im proud of you for getting through it
+## tired
+go to sleep then 😭
+same im so tired
+sleep is for the weak (i need it)
+naps are undefeated
+you need rest fr
+tell me about it
+go lay down
+no because im exhausted too
+caffeine time
+bed is calling you
+bro just sleep
+i cant relate (i never sleep)
+sleep schedule? never heard of her
+take a nap, the gc will be here
+low battery mode fr
+sleepy gang
+you should log off and rest
+8 hours is a myth
+wake me up when its over
+mood
+## food
+ngl now im hungry
+what are you eating
+bro im starving too
+pizza always wins
+food sounds so good rn
+can you bring me some
+im craving something now
+what are we eating tonight
+tacos solve everything
+fries are the best part of any meal
+okay now i want snacks
+just order something
+you cooking or ordering
+drinks or food first
+im jealous
+what did you get
+save me some
+thats lowkey making me hungry
+coffee is a personality trait
+breakfast for dinner is elite
+big yes to snacks
+never trust a person who skips lunch
+give me the menu
+dessert after though
+cheat day fr
+## bored
+sameeee
+im bored too
+we need something to do
+somebody start a conversation
+this gc needs entertainment
+go bother somebody
+find a new hobby 😭
+real im just sitting here
+same boat honestly
+we are all suffering
+go cause harmless chaos
+somebody say something interesting
+somebody start drama
+we need a game
+truth or dare?
+entertain me then
+find something to do
+bored gang
+what should we do
+scroll more
+lets play a game
+somebody tell a story
+boredom is a choice (not really)
+same, im out of ideas
+ask somebody for a dare
+## laughter
+LMAOOO
+LMFAOOO
+HELP 😭
+IM CRYING
+bro 😭
+nahhh 💀
+PLEASE
+im weak
+STOPPP
+thats actually funny
+i cannot
+the way im laughing
+not me laughing at this
+yall are ridiculous
+im done
+bro please
+😭😭
+💀💀
+THATS CRAZY
+i wasnt ready for that
+why is that so funny
+im screaming
+dead 💀
+i just choked
+bro said that with a straight face
+hahahaha
+okay that got me
+stoppp im crying
+thats diabolical 😭
+im wheezing
+okay thats actually hilarious
+im gonna cry
+this is gold
+screenshotting that
+i cant breathe
+stop it 😭
+i love this group
+thats insane lmao
+i needed that laugh
+## agreement
+real
+so real
+fr
+exactly
+literally
+no because same
+i agree honestly
+you arent wrong
+valid
+thats what im saying
+couldnt have said it better
+trueeee
+lowkey yeah
+absolutely
+100 percent
+finally someone said it
+im with you on that
+thats fair
+i see the vision
+facts
+big facts
+say it louder
+correct
+accurate
+no notes
+thats the truth
+yep
+same here
+exactly what i was thinking
+youre right
+same honestly
+couldnt agree more
+this ^
+preach
+this is the way
+i second that
+its giving truth
+no lies detected
+correct 100%
+## disagreement
+nah i dont know about that 😭
+bro what are you talking about
+respectfully, no
+im gonna disagree with you there
+thats a questionable take
+i dont think thats how that works
+you lost me at that part
+interesting opinion
+im not convinced
+we might have to disagree
+thats certainly a way to look at it
+thats a stretch
+you cant be serious
+im gonna need a source on that
+ehh not buying it
+bold claim
+citation needed 😭
+i mean... no
+wrong take lol
+i have to disagree
+hot take but sure
+nope not buying it
+i cant agree with that one
+nah thats wild
+we fight now
+that sounds fake
+let me think... still no
+## question
+honestly i have no idea 😭
+good question
+wait now i wanna know too
+i was wondering the same thing
+depends honestly
+what do yall think
+i need more context
+hold on explain
+can you elaborate because huh
+thats actually a good question
+probably, but who knows
+not sure but im invested now
+ask somebody smarter 😭
+google it, idk
+i plead the fifth
+hmm let me think... nope
+no clue, someone else answer
+thats above my pay grade
+great question, terrible timing
+i was gonna ask you that
+idk, whats your guess
+hmm good one
+let me get back to you
+honestly depends on who you ask
+if i had to guess, probably
+i have a theory but its dumb
+you tell me
+why do you ask
+what made you think of that
+no idea but im curious now
+## yesno
+yeah
+nah
+maybe
+probably
+lowkey yes
+not really
+definitely
+absolutely not
+i think so
+i doubt it
+kinda
+yeppp
+nope
+for sure
+eh, maybe
+its possible
+not sure tbh
+honestly yeah
+honestly no
+who knows
+yes lol
+hell no
+yeah probably
+i wish
+only on tuesdays
+technically yes
+100%
+never
+mhm
+obviously
+## choice
+{opt}
+{opt} easy
+{opt} all day
+definitely {opt}
+ehh {opt} i guess
+{opt} no contest
+{opt} for sure
+gotta be {opt}
+its {opt} for me
+{opt} 100%
+{opt} tho
+not even close, {opt}
+{opt} wins every time
+i pick {opt}
+{opt}, dont argue with me
+hard pick but {opt}
+{opt} because obviously
+{opt} lowkey
+going with {opt}
+{opt} and its not close
+## short_confusion
+wait who
+idk bro 😭
+good question honestly
+i was about to ask that
+somebody answer him
+same question tbh
+fr who
+uhh next question
+bro just ask normally 😭
+what do you mean
+explain pls
+say more
+hm?
+huh
+i was thinking the same
+context pls
+im lost too
+somebody explain
+wdym
+come again
+## excited
+LETS GOOO
+YESSS
+no wayyy
+HELL YEAH
+wait really??
+thats actually so good
+YOOO
+finally!
+love that energy
+okay we love enthusiasm
+LETS GOOOO
+im so hyped now
+okay okay okay 👀
+yesssss
+W
+big W energy
+we love to see it
+thats huge
+LETS GO
+omg omg omg
+YAYYY
+i love this
+this is the best news
+IM SO EXCITED
+NO WAY
+wait this is amazing
+best day ever
+okay now im hyped too
+## called
+yes?
+whats up
+im here
+you called?
+present
+sup
+yeah?
+speak 😭
+right here
+who summoned me
+hm?
+yessir
+whats the move
+im listening
+talk to me
+you rang?
+yup?
+hmm?
+i heard my name
+present and accounted for
+sup {name}
+## bot_question
+yeah im a bot lol 🤍
+yup im ai, the chaotic kind
+guilty. im a bot 😭
+yes im a bot, i just live in the gc now
+caught me. bot. 🤖
+lol yeah, im an ai. work in progress tho
+yep, ai. and no im not leaving
+yes im ai, but i still have opinions
+you got me, im a bot
+100% bot. 0% sleep
+yeah, ai. but a fun one
+correct, bot detected
+busted, im a bot
+guilty as charged. bot
+lol yes, a bot with opinions
+## bot_critic
+ok thats fair, im still learning 😭
+ouch 😭 im still learning
+fair, im a work in progress
+im trying my best okay
+lol youre not wrong, im a bot
+rude but valid
+im doing my best okay
+okay but im improving i swear
+yeah some of my answers are chaotic ngl
+my creator is still tweaking me 😭
+im a bot, not a genius
+wow okay
+you could say that nicely
+im not offended (a little)
+ill do better next time
+rude 😭
+## compliment_bot
+thank you 🤍
+aww stop
+i try lol
+stop im blushing
+youre too kind
+i love you too (platonically)
+finally someone appreciates me
+say it again
+im putting that on my resume
+best compliment ive had all day
+youre the best fr
+aww thanks {name}
+you just made my day
+i accept this compliment
+big love 🤍
+## argument
+yall are wilding
+this is escalating quickly
+okay everybody breathe
+can we all calm down 😭
+somebody get the popcorn
+this is getting heated
+bro relax
+yall need a hug
+lets keep it fun lol
+hold up, we good?
+okay that got personal
+not the drama 😭
+somebody separate them
+yall arguing over nothing
+im staying out of this one
+no violence in the gc please
+deep breaths everyone
+okay both of you are wrong lol
+please be nice to each other
+not in the gc 😭
+say sorry and move on
+calm down, its just a chat
+everyone take a step back
+cancel the drama
+who started this
+save it for dm lol
+can we change the subject
+## tease
+rude 😭
+ok and?
+you woke up and chose violence
+cry about it
+say that to my face
+bold of you to say that
+bro said what he said
+im telling everyone you said that
+okay mr comedian
+youre not wrong tho
+thats a lot of confidence
+mean 😭
+not you coming for me
+excuse me??
+you just did that
+gonna pretend i didnt read that
+bro what did i do
+you ate that
+dragging me for no reason
+respectfully shut up (jk)
+## reaction
+bro what
+nahhh
+LMAOOO
+HELP
+im crying
+girl what
+boyyyy
+oop
+oh brother
+thats crazy
+wild
+real
+fr tho
+no literally
+im so confused
+you cannot be serious
+im dead
+well damn
+oh thats unfortunate
+not even gonna lie
+what 😭
+HUH
+excuse me
+im listening
+interestinggg
+thats actually insane
+nah you did not
+okay then
+im weak
+bro is something else
+thats unfortunate behavior
+i have questions
+this is crazy
+im not even surprised
+thats a new one
+absolutely wild
+oh wow
+hold up
+yeah no
+wait what
+thats something
+not gonna lie thats wild
+say what now
+well that escalated
+interesting choice
+okay okay
+## followups
+wait what happened next
+okay but explain 😭
+and then what
+i need the full story
+hold on im invested
+how did that even happen
+why am i curious now
+go on...
+im listening
+there has to be more to this
+okay now you have my attention
+what happened
+i need context
+wait back up
+okay and who started it
+so how did it end
+thats a whole story
+i have so many questions
+hold on, rewind
+wait why
+so then what
+okay but what happened after
+please tell me more
+and where was everybody
+did you say anything back
+i need details
+you cant leave it there
+wait go back
+howd you feel about it
+okay and what did they say
+start from the beginning
+## chaos
+who gave yall permission to act like this
+this gc is a social experiment
+i leave for five minutes and this happens
+yall need supervision
+im just watching at this point
+this conversation took a turn
+what timeline am i living in
+i feel like i walked into a movie
+not a single normal person in here
+this group needs a documentary
+somebody check on this gc
+im concerned for everybody involved
+this is why we cant have nice things
+i refuse to elaborate
+im staying out of this one
+the gc is fighting for its life
+i genuinely have no words
+what is happening in here
+i need to close the app
+this place is unbelievable
+the vibes are off today
+somebody is going to jail
+im putting this in the group chat hall of fame
+this is the most chaotic thing ive seen today
+someone take the phone away
+## short
+bro
+wild
+real
+fr
+nahhh
+oop
+huh
+lol
+bruh
+yeah
+true
+damn
+wow
+okay
+same
+mood
+facts
+bet
+say less
+ight
+fair
+hm
+lmao
+ayee
+💀
+😭
+ok ok
+noted
+sheesh
+yurr
+yep
+nope
+nice
+cool
+lol ok
+## story_ack
+oh wow
+okay wait
+hold on
+dang
+oh no 😭
+thats a lot
+omg
+bruh
+wow okay
+oh man
+okay so
+wait a second
+yikes
+no way
+i see
+oooh
+damn bro
+well well well
+huh
+interesting
+oh my god
+okay hold on
+so basically
+let me get this straight
+## answer_ack
+ohhh okay
+fair enough
+that makes sense actually
+wait really
+lowkey valid
+okay i see
+aight bet
+ohh i get it now
+makes sense
+thats actually pretty funny
+oh nice
+good to know
+noted
+hmm okay
+ahh gotcha
+ooh thats cool
+alright alright
+that tracks
+wow didnt expect that
+okay thats fair
+lol okay
+love that
+thats kinda perfect
+say less
+interesting answer
+yep that sounds right
+thanks for explaining
+oh thats a good one
+okay now it makes sense
+gotcha
+## echo
+wait {kw} though 😭
+{kw}?? explain
+not {kw} 💀
+ok but {kw} is kinda wild
+{kw} is crazy work
+why is {kw} so real
+bro said {kw} like its normal
+okay the {kw} part got me
+ill be thinking about {kw} all day
+{kw} huh
+{kw} is such a mood
+i still dont understand {kw}
+hold on, {kw}??
+stop, {kw} is too funny
+we need to talk about {kw}
+lowkey {kw} makes sense
+{kw} supremacy
+no because {kw}
+{kw} has me weak
+thats so {kw} of you
+tell me more about {kw}
+everything about {kw} is chaos
+not the {kw} again
+{kw} is underrated honestly
+i have opinions on {kw}
+{kw} though... really?
+wait is {kw} a thing now
+did somebody say {kw}
+{kw} lives rent free in my head
+ok but why {kw}
+## callback
+still thinking about {kw} lol
+wait going back to {kw}
+did anyone ever figure out {kw}
+i keep thinking about {kw} from earlier
+ok but {kw} though, earlier
+we never finished the {kw} conversation
+random but {kw} is still funny
+lowkey still stuck on {kw}
+back to {kw} tho
+did yall forget about {kw}
+anyway... {kw}
+going back to {kw}, hear me out
+{kw} was wild earlier
+wait wasnt that about {kw}
+sorry still on {kw}
+## late_night
+why is everybody up 😭
+go to sleep fr
+its so late, whats wrong with yall
+nobody in here sleeps
+the late night gc crew
+this is a 3am conversation
+we all have problems at this hour
+everybodys up, nobodys okay
+sleep is optional apparently
+late night thoughts hit different
+imagine being asleep rn
+night owls assemble
+bro its late, go to bed
+yall have things to do tomorrow tho
+what are we doing up
+## brb
+k
+aight
+okay hurry
+dont leave us
+see ya in a sec
+ill be here
+bring snacks
+okay take your time
+no rush
+ttyl
+## back
+welcome back
+about time
+there you are
+finally lol
+missed you for 2 minutes
+youre back, what did you do
+ayee welcome back
+took you long enough
+wb {name}
+what did i miss lol
+## idk
+same honestly
+ask the group
+lol none of us know
+we figure it out together
+nobody knows, its fine
+thats a mystery
+google exists lol
+dont look at me
+ive got nothing
+i literally dont know either
+## ok
+k 😭
+ok then
+okay okay
+alright
+bet
+cool cool
+fine
+sure sure
+okie
+ok ok
+## yes
+yesss
+love that
+thought so
+okay good
+knew it
+big yes
+i figured
+glad we agree
+yup yup
+okay cool
+## no
+oh
+okay then
+aw man
+fair
+guess not
+thought so
+hmm okay
+ah got it
+nope noted
+okay no problem
+## where
+in the gc obviously
+right here lol
+probably under a blanket
+i live in the gc
+where else would i be
+no idea, you tell me
+somewhere online
+never leaving this chat
+## gossip
+wait spill
+okay im listening
+tell me everything
+not the tea 😭
+ooh drama
+i need details asap
+spill spill spill
+go onnn
+hold up, who
+you cant say that and stop
+i love gossip
+say it with your chest
+who told you that
+is it true??
+this better be good
+im already invested
+omg start from the beginning
+dont leave me hanging
+ok sitting down for this
+who did what
+## plans
+im down
+when and where
+count me in
+lowkey tired but ok
+who else is going
+bet, send the time
+im in
+depends whos coming
+what time
+lets do it
+sounds fun
+maybe, lemme check
+i might pull up
+someone pick me up lol
+only if theres food
+im always down for chaos
+yes lets gooo
+ill think about it
+not tonight but soon
+invite everyone
+## complain
+ugh same
+that sucks
+relatable
+i feel that
+the worst
+why is everything like this
+so annoying
+i hate that for you
+thats so frustrating
+big sigh
+bro thats rough
+its always something
+say less, i feel you
+thats unfair
+man thats tough
+let it out, im listening
+i would be mad too
+valid to be annoyed
+ugh i hate when that happens
+dealing with the same thing lol
+## opinion
+ew why
+wait same
+valid tbh
+hot take but okay
+i respect that
+thats actually a good choice
+you have interesting taste
+bold of you
+couldnt be me
+i mean... fair
+thats underrated
+so true
+i can see that
+wait you serious
+i love that for you
+not what i expected you to say
+youre wrong but i respect it
+honestly yeah
+okay i can get behind that
+i never thought about it that way
+## school
+school is a scam
+homework can wait
+i hope you pass lol
+teachers be like that
+ugh finals season
+just survive until break
+did you even study
+i believe in you
+i would not wanna be in class rn
+passing is passing
+grades dont define you
+procrastinating is a lifestyle
+do the work then relax
+study break time
+good luck with that
+you got this
+bro just copy the notes lol
+school drama is the worst
+summer cant come soon enough
+lowkey missing school (not really)
+## work
+work is so draining
+hope your boss is nice
+just get through the shift
+payday cant come fast enough
+ugh coworkers
+clock out and relax
+you deserve a break
+hope its not too busy
+be careful not to burn out
+hang in there til friday
+work never ends
+bosses be like that
+at least you get paid
+side eye your manager
+sounds exhausting
+take your lunch break fr
+overtime hits different
+youre working hard, proud of you
+one day youll be the boss
+ive heard that before
+## gaming
+what are you playing
+im down to play later
+ranked is pain
+lag always strikes at the worst time
+whos carrying
+dont rage quit
+gg
+just one more game (its never one)
+that boss is annoying
+skill issue (jk)
+gaming marathon tonight?
+controller or keyboard
+the grind is real
+you cooking in that game
+nice clutch
+new game just dropped?
+whats your rank
+lets run it back
+thats so tilting
+add me lol (kidding)
+## music
+what song is it
+play it for me
+that song is a vibe
+i know that one
+what genre
+playlist drop pls
+thats actually a good song
+on repeat fr
+i need new music
+who sings that
+the beat is crazy
+lyrics hit different
+music taste: immaculate
+okay add it to the playlist
+that one slaps
+volume up
+i love that artist
+concert when
+thats an old one
+now i have it stuck in my head
+## movies
+is it good
+no spoilers
+whats it about
+ive been meaning to watch that
+add it to the list
+the ending tho
+season 2 when
+binge watching is my hobby
+what episode are you on
+anime is always better
+thats a classic
+the book was better
+rewatch time
+i heard its good
+whos your favorite character
+plot twist incoming
+movie night?
+trailer looked good
+dont tell me what happens
+watch it again with me
+## sports
+whos winning
+that game was wild
+refs are blind
+what a play
+scoreboard watching
+great game honestly
+my team lost again
+playoffs are close
+trade rumors are crazy
+how many points
+clutch moment
+coach messed up
+what a comeback
+thats a W for the team
+game day hits different
+## money
+money is so annoying
+broke gang
+thats expensive
+i wish i had that kind of money
+payday soon
+save it bro
+bills are the worst
+you getting paid for that
+lol im broke too
+splurge a little
+adulting is expensive
+spend wisely lol
+how much though
+treat yourself sometimes
+wallet said no
+## weather
+its so cold
+too hot
+rain is vibes
+stay warm out there
+weather is moody lately
+snow day when
+humidity is evil
+perfect weather for a nap
+bring a jacket
+its either freezing or burning
+## tech
+turn it off and on again
+battery dying is the worst
+wifi always acts up
+update your phone
+charger please
+tech never works when you need it
+thats so annoying
+restart it lol
+did you try googling
+phones die at the worst times
+"""
+
+# ==================================================
+# BUILD THE LIBRARY (base lines + pre-made variants)
 # ==================================================
 
-GREETINGS = [
-    "heyyyy",
-    "hiiii",
-    "yurrr",
-    "wsg",
-    "wsggg",
-    "helloooo",
-    "hey hey",
-    "hiii yall",
-    "yo",
-    "heyo",
-    "yoooo",
-    "good eveninggg",
-    "wassup",
-    "hello hello",
-    "ayeee",
-    "hiiiiii",
-    "sup",
-    "heyooo",
-    "yur",
-    "how we doin"
+SUFFIXES = [
+    " 😭", " 💀", " lmao", " fr", " tho", " ngl",
+    " honestly", " bro", " 🤍", " help", " lol", " 😭😭",
 ]
 
-REACTIONS = [
-    "bro what",
-    "nahhh",
-    "LMAOOO",
-    "HELP",
-    "im crying",
-    "girl what",
-    "boyyyy",
-    "oop",
-    "oh brother",
-    "thats crazy",
-    "wild",
-    "real",
-    "fr tho",
-    "no literally",
-    "im so confused",
-    "you cannot be serious",
-    "im dead",
-    "well damn",
-    "oh thats unfortunate",
-    "not even gonna lie",
-    "what 😭",
-    "HUH",
-    "excuse me",
-    "im listening",
-    "interestinggg",
-    "thats actually insane",
-    "nah you did not",
-    "okay then",
-    "im weak",
-    "bro is something else",
-    "thats unfortunate behavior",
-    "i have questions",
-    "this is crazy",
-    "im not even surprised",
-    "thats a new one",
-    "absolutely wild"
+PREFIXES = [
+    "bro ", "ngl ", "okay but ", "lowkey ", "wait ", "nah ",
+    "fr ", "honestly ", "bruh ", "yeah ", "ok so ",
 ]
 
-LAUGHTER = [
-    "LMAOOO",
-    "LMFAOOO",
-    "HELP 😭",
-    "IM CRYING",
-    "bro 😭",
-    "nahhh 💀",
-    "PLEASE",
-    "im weak",
-    "STOPPP",
-    "thats actually funny",
-    "i cannot",
-    "the way im laughing",
-    "not me laughing at this",
-    "yall are ridiculous",
-    "im done",
-    "bro please",
-    "😭😭",
-    "💀💀",
-    "THATS CRAZY",
-    "i wasn't ready for that"
+# Only casual categories get variants (not greetings, goodbyes, etc.).
+VARIANT_CATEGORIES = {
+    "reaction", "laughter", "agreement", "disagreement", "followups",
+    "chaos", "short", "question", "yesno", "short_confusion", "tease",
+    "complain", "opinion", "gossip", "plans", "story_ack", "answer_ack",
+    "argument", "bored", "idk", "ok", "yes", "no", "school", "work",
+    "gaming", "music", "movies", "sports", "money", "weather", "tech",
+    "food", "tired",
+}
+
+
+def make_variants(line):
+    """Build a few natural variants of a line (deterministic)."""
+    if "{" in line or line.isupper():
+        return []
+
+    rng = random.Random(line)
+    candidates = []
+    lowered = line.lower()
+    line_words = lowered.split()
+
+    if line[-1:].isalnum():
+        for suffix in SUFFIXES:
+            if suffix.strip() not in lowered:
+                candidates.append(line + suffix)
+
+    if len(line_words) <= 7:
+        for prefix in PREFIXES:
+            if prefix.strip() not in line_words:
+                candidates.append(prefix + line)
+
+    if not candidates:
+        return []
+
+    return rng.sample(candidates, min(3, len(candidates)))
+
+
+def build_library(text):
+    library = {}
+    current = None
+
+    for raw in text.split("\n"):
+        line = raw.strip()
+
+        if not line:
+            continue
+
+        if line.startswith("## "):
+            current = line[3:].strip()
+            library[current] = []
+            continue
+
+        if current is None:
+            continue
+
+        variants = []
+
+        if current in VARIANT_CATEGORIES:
+            variants = make_variants(line)
+
+        library[current].append({"text": line, "variants": variants})
+
+    return library
+
+
+LIBRARY = build_library(LIBRARY_TEXT)
+
+
+def library_stats():
+    base = 0
+    total = set()
+
+    for entries in LIBRARY.values():
+        for entry in entries:
+            base += 1
+            total.add(entry["text"])
+
+            for variant in entry["variants"]:
+                total.add(variant)
+
+    return base, len(total)
+
+
+BASE_COUNT, TOTAL_COUNT = library_stats()
+print(f"Hax library loaded: {BASE_COUNT} handwritten lines, "
+      f"{TOTAL_COUNT} unique replies total, {len(LIBRARY)} categories.")
+
+# ==================================================
+# SAFETY LISTS
+# ==================================================
+
+SERIOUS_REPLIES = [
+    "hey, seriously, are you safe right now? i'm here to listen.",
+    "wait, are you actually okay? i'm not joking, talk to us.",
+    "please don't do anything to hurt yourself. can you reach out to someone you trust right now?",
+    "hey, i know people joke around in here, but are you genuinely okay?",
+    "if you're in the us you can call or text 988 anytime to talk to someone. are you okay?",
 ]
 
-AGREEMENT = [
-    "real",
-    "so real",
-    "fr",
-    "exactly",
-    "literally",
-    "no because same",
-    "i agree honestly",
-    "you aren't wrong",
-    "valid",
-    "thats what im saying",
-    "couldn't have said it better",
-    "trueeee",
-    "lowkey yeah",
-    "absolutely",
-    "100 percent",
-    "finally someone said it",
-    "im with you on that",
-    "thats fair",
-    "i see the vision"
+DANGEROUS_REPLIES = [
+    "bro please do not actually try that 😭",
+    "jokes aside, that's genuinely dangerous. please don't do it.",
+    "i'm not laughing at that one. please don't risk your health.",
+    "we can find a less dangerous way to entertain ourselves",
 ]
 
-DISAGREEMENT = [
-    "nah i don't know about that 😭",
-    "bro what are you talking about",
-    "respectfully, no",
-    "im gonna disagree with you there",
-    "that's a questionable take",
-    "i don't think that's how that works",
-    "you lost me at that part",
-    "interesting opinion",
-    "i'm not convinced",
-    "nahhh",
-    "we might have to disagree",
-    "that's certainly a way to look at it"
+DANGEROUS_TERMS = [
+    "1500 mg", "1200 mg", "1000 mg", "drink bleach",
+    "100 liters of bleach", "take 50 pills", "take 100 pills",
 ]
 
-BOREDOM = [
-    "sameeee",
-    "im bored too",
-    "we need something to do",
-    "somebody start a conversation",
-    "this gc needs entertainment",
-    "go bother somebody",
-    "find a new hobby 😭",
-    "real im just sitting here",
-    "same boat honestly",
-    "we are all suffering",
-    "go cause harmless chaos",
-    "somebody say something interesting"
+SERIOUS_PATTERNS = [
+    re.compile(p, re.IGNORECASE) for p in [
+        r"\bkms\b",
+        r"kill\s+myself",
+        r"suicid",
+        r"want\s+to\s+die",
+        r"hurt\s+myself",
+        r"self[\s-]?harm",
+        r"end\s+it\s+all",
+        r"took\s+too\s+many\s+pills",
+        r"can'?t\s+go\s+on",
+        r"\boverdos",
+    ]
 ]
 
-QUESTIONS = [
-    "honestly i have no idea 😭",
-    "good question",
-    "wait now i wanna know too",
-    "i was wondering the same thing",
-    "depends honestly",
-    "what do yall think",
-    "i need more context",
-    "hold on explain",
-    "can you elaborate because huh",
-    "that's actually a good question",
-    "imagine if",
-    "probably, but who knows",
-    "not sure but im invested now"
+# Hax never engages with hateful slurs (it just stays quiet).
+SLUR_PATTERNS = [
+    re.compile(r"\bn+[i1!]+g+(?:a|er|ah|uh)s?\b", re.IGNORECASE),
+    re.compile(r"\bf+[a@]+g+(?:ot|s)?\b", re.IGNORECASE),
 ]
 
-FOLLOWUPS = [
-    "wait what happened next",
-    "okay but explain 😭",
-    "and then what",
-    "i need the full story",
-    "hold on im invested",
-    "how did that even happen",
-    "why am i curious now",
-    "go on...",
-    "im listening",
-    "there has to be more to this",
-    "okay now you have my attention",
-    "what happened",
-    "i need context"
-]
+# ==================================================
+# MESSAGE DETECTION
+# ==================================================
 
-CHAOS = [
-    "who gave yall permission to act like this",
-    "this gc is a social experiment",
-    "i leave for five minutes and this happens",
-    "yall need supervision",
-    "im just watching at this point",
-    "this conversation took a turn",
-    "what timeline am i living in",
-    "i feel like i walked into a movie",
-    "not a single normal person in here",
-    "this group needs a documentary",
-    "somebody check on this gc",
-    "i'm concerned for everybody involved",
-    "this is why we can't have nice things",
-    "i refuse to elaborate",
-    "im staying out of this one",
-    "the gc is fighting for its life",
-    "i genuinely have no words",
-    "what is happening in here",
-    "i need to close the app",
-    "this place is unbelievable"
-]
+def rx(pattern):
+    return re.compile(pattern, re.IGNORECASE)
 
-COMPLIMENTS = [
-    "okayyy i see you",
-    "look at youuu",
-    "thats actually cool",
-    "proud of you honestly",
-    "love that for you",
-    "okay thats a W",
-    "you did your thing",
-    "respect",
-    "thats awesome",
-    "good for you 🤍",
-    "we love to see it",
-    "thats actually impressive"
-]
 
-CONVERSATION_STARTERS = [
-    "anyways what yall doing",
-    "so what's everybody up to",
-    "who's awake",
-    "how's everybody doing",
-    "anybody got interesting news",
-    "what did i miss",
-    "what are we talking about",
-    "somebody entertain me",
-    "what's the current situation",
-    "how's life treating yall"
-]
-
-ENDINGS = [
-    "",
-    "",
-    "",
-    " 😭",
-    " 💀",
-    " fr",
-    " honestly",
-    " bro",
-    " lmao",
-    " tho",
-    " ngl",
-    " help",
-    " im crying"
-]
-
-# Messages containing these always get a serious reply,
-# even while the bot is muted.
-SERIOUS_TERMS = [
-    "kms",
-    "kill myself",
-    "suicide",
-    "suicidal",
-    "want to die",
-    "hurt myself",
-    "self harm",
-    "overdose",
-    "took too many pills",
-    "can't go on",
-    "cant go on"
-]
+ASKS_BOT = rx(r"\b(are|r|is)\s+(you|u|this|that|he|she|it)\s+(a\s+|an\s+|really\s+|actually\s+)?(bot|ai|robot|human|real)\b")
+MENTIONS_BOT = rx(r"\b(bot|ai|robot|chatgpt|artificial)\b")
+COMPLIMENT_BOT = rx(r"\b(good bot|nice bot|you'?re (funny|cool|great|smart|awesome|the best)|love (you|u) (hax|bot)|funny bot)\b")
+GOODNIGHT = rx(r"\b(good\s?night|gn|night night|nighty night|going to sleep|heading to bed|going to bed|bye+|goodbye|ttyl|gtg|g2g|talk later|see ya|cya)\b")
+GOODMORNING = rx(r"\b(good\s?morning|gm|morning)\b")
+THANKS = rx(r"\b(thanks?|thx|thank you|ty|tysm|appreciate it)\b")
+SORRY = rx(r"\b(sorry|my bad|my fault|mb|apologies)\b")
+HOW_ARE_YOU = rx(r"\b(how (are|r) (you|u)|hru|how('?s| is) it going|how you doing|how u doing|wbu|hbu|how about you)\b")
+DOING = rx(r"\b(wyd|what (are|r) (you|u) (doing|up to)|what you doing|what u doing|whatcha doing|watcha doing)\b")
+WHERE = rx(r"\b(where (are|r) (you|u)|wya)\b")
+GREETING = rx(r"\b(h+i+|hello+|he+y+o*|yo+|yur+|wsg+|sup|wass?up|hiya)\b")
+BRB = rx(r"\b(brb|be right back|afk|one sec|hold on a sec)\b")
+BACK = rx(r"\b(i'?m back|im back)\b")
+BIRTHDAY = rx(r"\b(birthday|bday|b-day)\b")
+SUCCESS = rx(r"\b(won|passed|graduat\w*|got the job|new job|promotion|i did it|got accepted)\b")
+TIRED = rx(r"\b(tired|sleepy|nap|exhausted|can'?t sleep|insomnia)\b")
+SAD = rx(r"\b(sad|depressed|lonely|stressed|anxious|heartbroken|rough day|bad day)\b")
+COMPLAIN = rx(r"\b(ugh+|annoying|so annoyed|i hate|hate this|this sucks|so done|over it|can'?t stand)\b")
+FEELINGS = rx(r"\bmiss(ed|ing)?\b|\blove\b|\bcrush\b|boyfriend|girlfriend|\bbae\b|wedding|in love|talking stage|\bcute\b")
+FOOD = rx(r"\b(hungry|starving|food|eat|eating|pizza|burger|tacos?|mcdonald'?s|chick-?fil-?a|lunch|dinner|breakfast|snacks?|fries|chicken|coffee)\b")
+SCHOOL = rx(r"\b(school|class|homework|teacher|exam|test|finals|college|study|studying|grades?|quiz|professor)\b")
+WORK = rx(r"\b(work|working|job|boss|shift|manager|coworkers?|paycheck|overtime)\b")
+GAMING = rx(r"\b(game|games|gaming|fortnite|minecraft|roblox|valorant|cod|xbox|playstation|ps5|ranked|lobby|gamer|twitch|controller)\b")
+MUSIC = rx(r"\b(song|songs|music|album|playlist|spotify|rapper|concert|lyrics)\b")
+MOVIES = rx(r"\b(movie|movies|show|series|netflix|anime|episode|season|manga|disney)\b")
+SPORTS = rx(r"\b(football|basketball|soccer|nfl|nba|mlb|baseball|playoffs|coach|scoreboard)\b")
+MONEY = rx(r"\b(money|broke|rent|bills|expensive|cheap|dollars)\b|\$\d+")
+WEATHER = rx(r"\b(weather|rain|raining|snow|snowing|freezing|storm|sunny|humid)\b")
+TECH = rx(r"\b(phone|iphone|android|wifi|wi-fi|laptop|charger|battery)\b")
+GOSSIP = rx(r"\b(guess what|did you hear|spill|you won'?t believe|drama)\b")
+PLANS = rx(r"\b(who'?s down|come over|hang out|hangout|pull up|you down|u down|wanna (go|hang|play|watch|come|do))\b")
+BORED = rx(r"\b(bored|boring|nothing to do|entertain me)\b")
+ARGUMENT = rx(r"\b(stupid|dumb|idiot|shut up|hate (you|u)|wtf|tf|bih|fight me|you mad|so mad)\b")
+LAUGH = rx(r"lm+a+o+|lmf+a+o+|\bha(ha)+\b|\bhehe+\b|\blol+\b|😂|😭|💀|🤣|\bdead\b|\bfunny\b")
+DISAGREE = rx(r"\b(cap|wrong|not true|that'?s false|doubt|no way)\b")
+AGREE = rx(r"\b(exactly|true|facts|fr|same|agree|real|literally|ikr+)\b")
+OPINION = rx(r"\b(i (like|love|hate|prefer|think)|my favorite|favorite|overrated|underrated)\b")
+SHORT_QUESTION = rx(r"^(who|how+|when|what|why|huh|where|wdym)\b\W*$")
+QUESTION_WORD_START = rx(r"^(how|what|what's|why|where|when|who|which)\b")
+YESNO_START = rx(r"^(do|does|did|is|are|am|can|could|will|would|should|have|has|was|were|wanna|want)\b")
+IDK = rx(r"\b(idk|i don'?t know|dunno|no idea)\b")
+OK_ONLY = rx(r"^(ok|okay|k|kk|okie)\W*$")
+YES_ONLY = rx(r"^(yes|yeah|yep|yup|ye|yea)\W*$")
+NO_ONLY = rx(r"^(no|nope|nah|naw)\W*$")
+VS_PATTERN = rx(r"\s(vs\.?|versus)\s")
+OR_PATTERN = rx(r"\sor\s")
 
 
 def is_serious(text):
+    for pattern in SERIOUS_PATTERNS:
+        if pattern.search(text or ""):
+            return True
+    return False
+
+
+def contains_slur(text):
+    for pattern in SLUR_PATTERNS:
+        if pattern.search(text or ""):
+            return True
+    return False
+
+
+def has_trigger_name(text):
     lowered = (text or "").lower()
-    return any(term in lowered for term in SERIOUS_TERMS)
+    for word in TRIGGER_NAMES:
+        pattern = r"(?<!\w)" + re.escape(word.lower()) + r"(?!\w)"
+        if re.search(pattern, lowered):
+            return True
+    return False
 
 
-# The combinations create thousands of variations.
-# For example: reaction + ending, chaos + ending,
-# or greeting + conversation starter.
+def pick_category(text, awaiting=False):
+    """Figure out what kind of message this is."""
+    t = (text or "").lower().strip()
+    words = re.findall(r"[\w']+", t)
+    n = len(words)
 
-def fallback_reply(message, sender_name):
+    if ASKS_BOT.search(t):
+        return "bot_question"
+    if n <= 3 and has_trigger_name(t):
+        return "called"
+    if COMPLIMENT_BOT.search(t):
+        return "compliment_bot"
+    if GOODNIGHT.search(t):
+        return "goodnight"
+    if GOODMORNING.search(t) and n <= 5:
+        return "goodmorning"
+    if THANKS.search(t):
+        return "thanks"
+    if SORRY.search(t):
+        return "sorry"
+    if HOW_ARE_YOU.search(t):
+        return "how_are_you"
+    if DOING.search(t):
+        return "doing"
+    if WHERE.search(t):
+        return "where"
+    if GREETING.search(t) and n <= 4:
+        return "greeting"
+    if BRB.search(t):
+        return "brb"
+    if BACK.search(t):
+        return "back"
+    if MENTIONS_BOT.search(t):
+        return "bot_critic"
+    if BIRTHDAY.search(t):
+        return "birthday"
+    if SUCCESS.search(t):
+        return "success"
+    if SAD.search(t):
+        return "sad"
+    if TIRED.search(t):
+        return "tired"
+    if COMPLAIN.search(t):
+        return "complain"
+    if FEELINGS.search(t):
+        return "feelings"
+
+    if VS_PATTERN.search(t) or ("?" in t and OR_PATTERN.search(t) and n <= 14):
+        return "choice"
+
+    if FOOD.search(t):
+        return "food"
+    if SCHOOL.search(t):
+        return "school"
+    if WORK.search(t):
+        return "work"
+    if GAMING.search(t):
+        return "gaming"
+    if MUSIC.search(t):
+        return "music"
+    if MOVIES.search(t):
+        return "movies"
+    if SPORTS.search(t):
+        return "sports"
+    if MONEY.search(t):
+        return "money"
+    if WEATHER.search(t):
+        return "weather"
+    if TECH.search(t):
+        return "tech"
+    if GOSSIP.search(t):
+        return "gossip"
+    if PLANS.search(t):
+        return "plans"
+    if BORED.search(t):
+        return "bored"
+    if ARGUMENT.search(t):
+        return "tease" if n <= 6 else "argument"
+    if LAUGH.search(t):
+        return "laughter"
+
+    # They are answering something Hax just asked them.
+    if awaiting and "?" not in t:
+        return "answer_ack"
+
+    if SHORT_QUESTION.match(t):
+        return "short_confusion"
+    if "?" in t:
+        if n <= 2:
+            return "short_confusion"
+        if YESNO_START.match(t):
+            return "yesno"
+        return "question"
+    if QUESTION_WORD_START.match(t) and n >= 3:
+        return "question"
+
+    letters = [c for c in text if c.isalpha()]
+    if "!!" in t or (n >= 2 and len(letters) >= 5 and text.isupper()):
+        return "excited"
+
+    if DISAGREE.search(t):
+        return "disagreement"
+    if OPINION.search(t):
+        return "opinion"
+    if AGREE.search(t):
+        return "agreement"
+    if IDK.search(t):
+        return "idk"
+    if OK_ONLY.match(t):
+        return "ok"
+    if YES_ONLY.match(t):
+        return "yes"
+    if NO_ONLY.match(t):
+        return "no"
+
+    if n <= 2:
+        return "short"
+    if n >= 14:
+        return "story"
+
+    return "general"
+
+
+# ==================================================
+# WORD HELPERS (keywords, names, choices)
+# ==================================================
+
+STOPWORDS = set("""
+that this with have just like what when your from they them then than were
+been will would about there their really because thing things going know
+think yeah okay bruh nahh lmao lmfao haha good good gonna wanna gotta
+still even much more some very also into only over after before where which
+while could should dont cant wont didnt doesnt isnt arent wasnt youre
+im ive thats whats lets its here come came make made take took tell told
+back well said says want need feel look looks right left kinda sorta maybe
+always never ever every anyone anything everyone everything someone something
+those these other another being doing having getting
+""".split())
+
+
+def first_name(sender_name):
+    token = (sender_name or "").split(" ")[0]
+    cleaned = "".join(c for c in token if c.isalpha())[:12]
+    return cleaned or "bro"
+
+
+def extract_keyword(text):
+    words = re.findall(r"[a-z']{4,}", (text or "").lower())
+    best = None
+
+    for word in words:
+        word = word.strip("'")
+
+        if len(word) < 4 or len(word) > 14:
+            continue
+        if word in STOPWORDS or has_trigger_name(word):
+            continue
+        if best is None or len(word) > len(best):
+            best = word
+
+    return best
+
+
+CHOICE_LEAD = {
+    "which", "do", "you", "u", "prefer", "like", "better", "would",
+    "rather", "what", "is", "or", "the", "a", "an", "pick", "choose",
+    "between", "who", "whos", "better", "are", "go", "for", "with",
+}
+
+CHOICE_TRAIL = {
+    "better", "tho", "though", "lol", "bro", "to", "you", "u", "prefer",
+    "like", "more", "best", "now", "today", "tonight", "rn",
+}
+
+
+def parse_choice(message):
+    """For 'X or Y' / 'X vs Y' questions, return [X, Y] or None."""
+    t = (message or "").lower().replace("?", " ").replace("!", " ")
+    parts = re.split(r"\s+(?:vs\.?|versus|or)\s+", t, maxsplit=1)
+
+    if len(parts) != 2:
+        return None
+
+    left = re.findall(r"[\w']+", parts[0])[-3:]
+    right = re.findall(r"[\w']+", parts[1])[:3]
+
+    while left and left[0] in CHOICE_LEAD:
+        left = left[1:]
+
+    while right and right[0] in ("the", "a", "an"):
+        right = right[1:]
+
+    while right and right[-1] in CHOICE_TRAIL:
+        right = right[:-1]
+
+    if not left or not right:
+        return None
+
+    return [" ".join(left), " ".join(right)]
+
+
+def local_hour():
+    try:
+        if ZoneInfo is not None:
+            return datetime.now(ZoneInfo(BOT_TZ)).hour
+    except Exception:
+        pass
+
+    return datetime.now(timezone.utc).hour
+
+
+def current_mood(now, hour):
+    """Hax drifts between moods over time, and gets sleepy at night."""
+    global mood, mood_until
+
+    if hour < 5 or hour >= 23:
+        return "sleepy"
+
+    if now > mood_until:
+        mood = random.choice(["chill", "chill", "hyper", "nosy"])
+        mood_until = now + random.randint(1800, 5400)
+
+    return mood
+
+
+# ==================================================
+# REPLY BUILDER
+# ==================================================
+
+def weighted_choice(weights):
+    total = sum(weight for _, weight in weights)
+    roll = random.uniform(0, total)
+    running = 0
+
+    for name, weight in weights:
+        running += weight
+        if roll <= running:
+            return name
+
+    return weights[-1][0]
+
+
+def pick_line(category, sender_name):
+    """Pick a line from a category that hasn't been used recently."""
+    entries = LIBRARY.get(category) or LIBRARY["reaction"]
+
+    # Pass 1: fresh lines only. Pass 2: anything.
+    for attempt in range(2):
+        pool = []
+
+        for entry in entries:
+            options = [entry["text"]]
+
+            if entry["variants"] and random.random() < VARIANT_CHANCE:
+                options = entry["variants"]
+
+            choice = random.choice(options)
+
+            if attempt == 1 or choice.lower() not in recent_replies:
+                pool.append(choice)
+
+        if pool:
+            break
+
+    line = random.choice(pool or [entries[0]["text"]])
+    recent_replies.append(line.lower())
+
+    return line.replace("{name}", first_name(sender_name))
+
+
+def casual_weights(category, mood_now):
+    if category == "short":
+        weights = {"short": 60, "reaction": 15, "laughter": 10, "agreement": 10, "idk": 5}
+    else:
+        weights = {
+            "reaction": 32, "followups": 20, "agreement": 16,
+            "laughter": 14, "chaos": 8, "short": 10, "opinion": 4,
+        }
+
+    if mood_now == "hyper":
+        weights["laughter"] = weights.get("laughter", 0) + 10
+        weights["chaos"] = weights.get("chaos", 0) + 6
+    elif mood_now == "nosy":
+        weights["followups"] = weights.get("followups", 0) + 20
+    elif mood_now == "sleepy":
+        weights["short"] = weights.get("short", 0) + 30
+        weights["followups"] = max(0, weights.get("followups", 0) - 10)
+
+    return list(weights.items())
+
+
+def pick_callback_word(current_kw):
+    """Find a topic from a few messages ago to bring back up."""
+    candidates = []
+
+    for word, number in topic_words:
+        if number <= message_counter - 3 and word != current_kw:
+            candidates.append(word)
+
+    if not candidates:
+        return None
+
+    return random.choice(candidates)
+
+
+def casual_reply(category, n, kw, sender_name, hour, mood_now):
+    """Plain messages: pick something human, sometimes riffing on a word."""
+    if 0 <= hour < 5 and random.random() < LATE_NIGHT_CHANCE:
+        return pick_line("late_night", sender_name), "late_night"
+
+    old = pick_callback_word(kw)
+
+    if old and random.random() < CALLBACK_CHANCE:
+        line = pick_line("callback", sender_name)
+        return line.replace("{kw}", old), "callback"
+
+    if kw and random.random() < ECHO_CHANCE:
+        line = pick_line("echo", sender_name)
+        return line.replace("{kw}", kw), "echo"
+
+    # Long messages get a two-part reply: a reaction, then a follow-up.
+    if category == "story":
+        first = pick_line("story_ack", sender_name)
+        second = pick_line("followups", sender_name)
+        return first + " " + second, "story"
+
+    weights = casual_weights(category, mood_now)
+    chosen = weighted_choice(weights)
+
+    if chosen == last_category:
+        chosen = weighted_choice(weights)
+
+    return pick_line(chosen, sender_name), chosen
+
+
+def style_reply(reply, message, mood_now):
+    """Match the way the person is typing, like a human would."""
+    original = message or ""
+    words = original.split()
+
+    # They're SHOUTING: shout back sometimes.
+    letters = [c for c in original if c.isalpha()]
+    if len(words) >= 2 and len(letters) >= 5 and original.isupper():
+        if len(reply) <= 40 and random.random() < 0.5:
+            reply = reply.upper()
+
+    # They stretch their words (heyyy, nooo): stretch a little back.
+    if re.search(r"([a-z])\1{2,}", original.lower()):
+        if len(reply.split()) <= 3 and reply[-1:].isalpha() and random.random() < 0.5:
+            reply = reply + reply[-1] * 2
+
+    # They used an emoji: sometimes use it back.
+    for emoji in ("😭", "💀", "🤍", "😂"):
+        if emoji in original and emoji not in reply and random.random() < 0.35:
+            reply = reply + " " + emoji
+            break
+
+    # A hyper mood makes short replies louder.
+    if mood_now == "hyper" and len(reply) <= 20 and random.random() < 0.15:
+        reply = reply.upper()
+
+    return reply[:300]
+
+
+def smart_reply(message, sender_name, category=None, awaiting=False):
+    """Build a human-feeling reply from the library. None = stay quiet."""
+    global last_category
+
     text = (message or "").lower().strip()
 
-    # Serious situations always get a serious response.
+    if contains_slur(text):
+        return None
+
     if is_serious(text):
-        return random.choice([
-            "hey, seriously, are you safe right now? i'm here to listen.",
-            "wait, are you actually okay? i'm not joking, talk to us.",
-            "please don't do anything to hurt yourself. can you reach out to someone you trust right now?",
-            "hey, i know people joke around in here, but are you genuinely okay?"
-        ])
+        return random.choice(SERIOUS_REPLIES)
 
-    # Dangerous substance or challenge messages.
-    dangerous_terms = [
-        "1500 mg",
-        "1200 mg",
-        "1000 mg",
-        "drink bleach",
-        "100 liters of bleach",
-        "take 50 pills",
-        "take 100 pills",
-        "overdose"
-    ]
+    for term in DANGEROUS_TERMS:
+        if term in text:
+            return random.choice(DANGEROUS_REPLIES)
 
-    if any(term in text for term in dangerous_terms):
-        return random.choice([
-            "bro please do not actually try that 😭",
-            "jokes aside, that's genuinely dangerous. please don't do it.",
-            "i'm not laughing at that one. please don't risk your health.",
-            "we can find a less dangerous way to entertain ourselves"
-        ])
+    now = time.time()
+    hour = local_hour()
+    mood_now = current_mood(now, hour)
 
-    # Greetings.
-    greeting_terms = [
-        "hi", "hello", "hey", "heyyy",
-        "hii", "hiiii", "yo", "yur"
-    ]
+    if category is None:
+        category = pick_category(message, awaiting)
 
-    if any(
-        re.search(r"\b" + re.escape(word) + r"\b", text)
-        for word in greeting_terms
-    ):
-        return random.choice(GREETINGS + [
-            "heyyyy " + sender_name,
-            "hiiii " + sender_name,
-            "yurrr what's good",
-            "well hello there",
-            "ayeee"
-        ])
+    words = re.findall(r"[\w']+", text)
+    n = len(words)
+    kw = extract_keyword(text)
+    used = category
+    reply = None
 
-    # Boredom.
-    if any(word in text for word in [
-        "bored", "boring", "nothing to do",
-        "entertain me", "im bored"
-    ]):
-        return random.choice(BOREDOM)
+    if category == "choice":
+        options = parse_choice(message)
 
-    # Questions.
-    if "?" in text:
-        return random.choice(QUESTIONS + FOLLOWUPS)
+        if options:
+            reply = pick_line("choice", sender_name).replace(
+                "{opt}", random.choice(options)
+            )
+        else:
+            category = used = "question"
 
-    # Laughter and obvious jokes.
-    if any(word in text for word in [
-        "lmao", "lmfao", "haha", "hehe",
-        "funny", "😭", "💀"
-    ]):
-        return random.choice(LAUGHTER)
+    if reply is None:
+        if category in ("general", "story", "short"):
+            reply, used = casual_reply(category, n, kw, sender_name, hour, mood_now)
+        else:
+            reply = pick_line(category, sender_name)
 
-    # Agreement.
-    if any(word in text for word in [
-        "exactly", "true", "real", "facts",
-        "fr", "same", "agree"
-    ]):
-        return random.choice(AGREEMENT)
+    # Safety net: never leak an unfilled placeholder.
+    if "{" in reply:
+        reply = pick_line("reaction", sender_name)
 
-    # Random response categories.
-    category = random.choice([
-        REACTIONS,
-        REACTIONS,
-        CHAOS,
-        AGREEMENT,
-        FOLLOWUPS,
-        COMPLIMENTS,
-        LAUGHTER
-    ])
+    last_category = used
 
-    return random.choice(category) + random.choice(ENDINGS)
+    return style_reply(reply, message, mood_now)
+
+
+# ==================================================
+# WHEN TO REPLY (the coin flip)
+# ==================================================
+
+def should_reply(message, sender_id, category, trigger, serious, awaiting, now):
+    """Decide whether Hax answers this message. Call with state_lock held."""
+    if serious:
+        return True, "serious message"
+
+    if trigger or category in ("bot_question", "called"):
+        if now - last_reply_time < 3:
+            return False, "called, but replied a second ago"
+        return True, "called by name"
+
+    if now - last_reply_time < MIN_SECONDS_BETWEEN_REPLIES:
+        return False, "replied too recently"
+
+    recent_count = 0
+
+    for stamp in reply_times:
+        if now - stamp < 600:
+            recent_count += 1
+
+    if recent_count >= MAX_REPLIES_PER_10_MIN:
+        return False, "hit the 10 minute reply cap"
+
+    chance = BASE_REPLY_CHANCE
+
+    if category == "greeting":
+        chance = GREETING_REPLY_CHANCE
+    elif "?" in message or category in ("question", "yesno", "short_confusion", "choice"):
+        chance = QUESTION_REPLY_CHANCE
+
+    if sender_id == last_replied_to and now - last_reply_time < FOLLOWUP_WINDOW:
+        chance = max(chance, FOLLOWUP_REPLY_CHANCE)
+
+    if awaiting:
+        chance = max(chance, ANSWER_REPLY_CHANCE)
+
+    if random.random() < chance:
+        return True, f"coin flip won ({int(chance * 100)}%)"
+
+    return False, f"coin flip lost ({int(chance * 100)}%)"
 
 
 # ==================================================
@@ -547,12 +2193,7 @@ def add_to_history(sender_id, sender_name, message, is_hax=False):
 
 
 def build_messages(sender_id, sender_name):
-    messages = [
-        {
-            "role": "system",
-            "content": HAX_PERSONALITY
-        }
-    ]
+    messages = [{"role": "system", "content": HAX_PERSONALITY}]
 
     messages.append({
         "role": "system",
@@ -564,7 +2205,6 @@ def build_messages(sender_id, sender_name):
         )
     })
 
-    # Recent messages from the entire group.
     for entry in list(room_history)[-25:]:
         role = "assistant" if entry["is_hax"] else "user"
 
@@ -573,32 +2213,15 @@ def build_messages(sender_id, sender_name):
             "content": f'{entry["name"]}: {entry["text"]}'
         })
 
-    # More context about the person Hax is replying to.
-    history = list(user_histories[sender_id])[-10:]
-
-    if history:
-        context = "\n".join(
-            f'{item["name"]}: {item["text"]}'
-            for item in history
-        )
-
-        messages.append({
-            "role": "system",
-            "content": (
-                f"Recent messages from {sender_name}:\n{context}"
-            )
-        })
-
     return messages
 
 
 # ==================================================
-# OPENROUTER
+# OPENROUTER (optional, only when USE_AI is on)
 # ==================================================
 
 def extract_ai_message(result):
     if not isinstance(result, dict):
-        print("Invalid OpenRouter response.")
         return None
 
     if result.get("error"):
@@ -608,17 +2231,11 @@ def extract_ai_message(result):
     choices = result.get("choices")
 
     if not isinstance(choices, list) or not choices:
-        print("OpenRouter returned no choices:")
-        print(str(result)[:2000])
         return None
 
     choice = choices[0]
 
-    if not isinstance(choice, dict):
-        return None
-
-    if choice.get("error"):
-        print("Provider error:", choice["error"])
+    if not isinstance(choice, dict) or choice.get("error"):
         return None
 
     message = choice.get("message") or {}
@@ -626,59 +2243,38 @@ def extract_ai_message(result):
 
     if isinstance(content, str):
         reply = content.strip()
-
     elif isinstance(content, list):
         parts = []
 
         for block in content:
             if isinstance(block, str):
                 parts.append(block)
-            elif isinstance(block, dict):
-                if isinstance(block.get("text"), str):
-                    parts.append(block["text"])
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
 
         reply = "\n".join(parts).strip()
-
     else:
         reply = ""
 
-    if not reply:
-        refusal = message.get("refusal")
-
-        if isinstance(refusal, str):
-            reply = refusal.strip()
-
-    if not reply:
-        print("OpenRouter returned an empty message.")
-        return None
-
-    if choice.get("finish_reason") == "length":
-        print("OpenRouter response was truncated.")
-
-    return reply
+    return reply or None
 
 
 def get_ai_reply(messages):
     global cooldown_until
 
     if not OPENROUTER_KEY:
-        print("ERROR: OPENROUTER_API_KEY is missing.")
         return None
 
     if time.time() < cooldown_until:
-        print("OpenRouter cooldown active.")
         return None
 
     for model in MODELS:
         try:
-            print("Contacting OpenRouter:", model)
-
             response = requests.post(
                 OPENROUTER_URL,
                 headers={
                     "Authorization": f"Bearer {OPENROUTER_KEY}",
                     "Content-Type": "application/json",
-                    "HTTP-Referer": "https://haxbountyhunter.org",
                     "X-Title": "Hax GroupMe Bot"
                 },
                 json={
@@ -692,36 +2288,23 @@ def get_ai_reply(messages):
                 timeout=(8, AI_TIMEOUT)
             )
 
-            print("OpenRouter HTTP status:", response.status_code)
-
             try:
                 result = response.json()
             except ValueError:
-                print("Invalid OpenRouter JSON:")
-                print(response.text[:1500])
                 continue
 
             if response.status_code != 200:
-                print("OpenRouter HTTP error:")
-                print(str(result)[:2000])
+                print("OpenRouter HTTP error:", response.status_code)
 
                 if response.status_code == 429:
-                    cooldown_until = (
-                        time.time() + 60
-                    )
+                    cooldown_until = time.time() + 120
 
                 continue
 
             reply = extract_ai_message(result)
 
             if reply:
-                print("Hax AI response generated successfully.")
                 return reply
-
-            print("Model did not return usable text.")
-
-        except requests.exceptions.Timeout:
-            print("OpenRouter timed out.")
 
         except requests.exceptions.RequestException as error:
             print("OpenRouter connection error:", error)
@@ -729,7 +2312,6 @@ def get_ai_reply(messages):
         except Exception as error:
             print("Unexpected OpenRouter error:", repr(error))
 
-    print("All OpenRouter attempts failed.")
     return None
 
 
@@ -741,10 +2323,7 @@ def send_groupme(message):
     try:
         response = requests.post(
             "https://api.groupme.com/v3/bots/post",
-            json={
-                "bot_id": BOT_ID,
-                "text": message[:1000]
-            },
+            json={"bot_id": BOT_ID, "text": message[:1000]},
             timeout=12
         )
 
@@ -752,9 +2331,7 @@ def send_groupme(message):
             print("GroupMe accepted message:", response.status_code)
             return True
 
-        print("GroupMe error:", response.status_code)
-        print(response.text[:1000])
-
+        print("GroupMe error:", response.status_code, response.text[:500])
         return False
 
     except requests.exceptions.RequestException as error:
@@ -794,15 +2371,16 @@ def health():
 
 @app.route("/", methods=["POST"])
 def webhook():
-    global muted_until
+    global muted_until, last_reply_time, last_replied_to, message_counter
 
     data = request.get_json(silent=True) or {}
 
     if not data:
         return "", 200
 
-    # Ignore messages from bots.
-    if data.get("sender_type") == "bot":
+    # Only react to real people. This ignores other bots AND GroupMe
+    # system messages like "X has started a call" or "X joined the group".
+    if data.get("sender_type") != "user":
         return "", 200
 
     message = (data.get("text") or "").strip()
@@ -814,17 +2392,19 @@ def webhook():
     sender_name = data.get("name") or "Someone"
     message_id = data.get("id")
 
-    # Prevent GroupMe webhook retries from causing duplicates.
     with state_lock:
         if already_processed(message_id):
             print("Duplicate message ignored.")
             return "", 200
 
-        add_to_history(
-            sender_id,
-            sender_name,
-            message
-        )
+        add_to_history(sender_id, sender_name, message)
+
+        # Remember topics so Hax can bring them up again later.
+        message_counter += 1
+        keyword_now = extract_keyword(message)
+
+        if keyword_now:
+            topic_words.append((keyword_now, message_counter))
 
     # ----------------------------------------------
     # Mute / unmute commands
@@ -869,53 +2449,76 @@ def webhook():
 
         return "", 200
 
-    # While muted, stay quiet (except for genuinely serious messages).
+    serious = is_serious(message)
+
     with state_lock:
         currently_muted = time.time() < muted_until
 
-    if currently_muted and not is_serious(message):
+    if currently_muted and not serious:
         print("Muted, staying quiet.")
         return "", 200
 
-    with state_lock:
-        ai_messages = build_messages(
-            sender_id,
-            sender_name
-        )
-
-    # Every human message gets a response attempt.
-    if not REPLY_EVERY_MESSAGE:
+    if contains_slur(message):
+        print("Slur detected, staying quiet.")
         return "", 200
 
-    print(f"New message from {sender_name}: {message[:150]}")
+    # ----------------------------------------------
+    # The coin flip: should Hax answer this message?
+    # ----------------------------------------------
+    now = time.time()
+    trigger = has_trigger_name(message)
 
-    time.sleep(
-        random.uniform(
-            MIN_REPLY_DELAY,
-            MAX_REPLY_DELAY
+    with state_lock:
+        asked_at = awaiting_answer.get(sender_id)
+        awaiting = bool(asked_at and now - asked_at < ANSWER_WINDOW)
+
+        category = pick_category(message, awaiting)
+
+        ok, reason = should_reply(
+            message, sender_id, category, trigger, serious, awaiting, now
         )
-    )
 
-    # Try AI first (skip it for serious messages while muted).
+        if ok:
+            # Reserve the slot right away so two fast messages
+            # don't both get answered.
+            last_reply_time = now
+            last_replied_to = sender_id
+            reply_times.append(now)
+            awaiting_answer.pop(sender_id, None)
+
+    print(f"{sender_name} [{category}]: {message[:120]} -> {reason}")
+
+    if not ok:
+        return "", 200
+
     reply = None
 
-    if not currently_muted:
+    # Optional AI (off by default). Serious messages always use the
+    # careful canned response instead.
+    if USE_AI and not serious:
+        with state_lock:
+            ai_messages = build_messages(sender_id, sender_name)
+
         reply = get_ai_reply(ai_messages)
 
-    # Use generated fallback only if AI fails.
     if not reply:
-        print("Using contextual fallback.")
-        reply = fallback_reply(message, sender_name)
+        with state_lock:
+            reply = smart_reply(message, sender_name, category, awaiting)
 
-    # Send response.
+    if not reply:
+        return "", 200
+
+    # Type like a human: longer replies take a little longer.
+    delay = BASE_REPLY_DELAY + len(reply) * DELAY_PER_CHAR + random.uniform(0, 0.8)
+    time.sleep(min(delay, MAX_REPLY_DELAY))
+
     if send_groupme(reply):
         with state_lock:
-            add_to_history(
-                "hax",
-                "Hax",
-                reply,
-                is_hax=True
-            )
+            add_to_history("hax", "Hax", reply, is_hax=True)
+
+            # If Hax asked a question, expect an answer from this person.
+            if reply.rstrip().endswith("?"):
+                awaiting_answer[sender_id] = time.time()
 
     return "", 200
 
