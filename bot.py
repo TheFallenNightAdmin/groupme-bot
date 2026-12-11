@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import random
 import requests
@@ -20,9 +21,17 @@ MAX_GAP = 4
 CONVO_TIMEOUT = 120      # seconds of silence from that person before the conversation ends
 MAX_CONVO_REPLIES = 6    # max bot replies per conversation (protects the free limit)
 
-# Words that make the bot start talking right away. Empty = off.
-# Example: ALWAYS_REPLY_WORDS = ["helper"]
-ALWAYS_REPLY_WORDS = []
+# When someone says one of these names (whole word, any case), the bot replies right away
+# and starts a conversation with them.
+TRIGGER_NAMES = [
+    "fällen",
+    "fallen",
+    "fallen angel",
+    "cj",
+    "angel",
+    "bot",
+    "helper",
+]
 
 # Free models, tried in order. "openrouter/free" picks an available free model for you.
 # If OPENROUTER_MODEL is set in Render, it goes first.
@@ -133,10 +142,12 @@ def pick_fallback():
     return choice
 
 
-def has_trigger_word(text):
+def has_trigger_name(text):
+    """True if the message contains one of the trigger names as a whole word."""
     lowered = text.lower()
-    for word in ALWAYS_REPLY_WORDS:
-        if word in lowered:
+    for word in TRIGGER_NAMES:
+        pattern = r"(?<!\w)" + re.escape(word.lower()) + r"(?!\w)"
+        if re.search(pattern, lowered):
             return True
     return False
 
@@ -215,103 +226,3 @@ def send(text):
         )
         print("GroupMe send status:", r.status_code, r.text, flush=True)
     except Exception as e:
-        print("GroupMe send error:", e, flush=True)
-
-
-def end_conversation(reason):
-    global convo_user, convo_name, convo_replies
-    global messages_since_reply, next_reply_at
-    print("Conversation ended (" + reason + ")", flush=True)
-    convo_user = None
-    convo_name = ""
-    convo_replies = 0
-    messages_since_reply = 0
-    next_reply_at = random.randint(MIN_GAP, MAX_GAP)
-
-
-@app.route("/", methods=["POST"])
-def callback():
-    global messages_since_reply, next_reply_at
-    global convo_user, convo_name, convo_last_time, convo_replies
-
-    started = time.time()
-    data = request.get_json(force=True, silent=True) or {}
-    print(
-        "Incoming:",
-        data.get("sender_type"),
-        data.get("name"),
-        data.get("text"),
-        flush=True,
-    )
-
-    # Never respond to bots (including ourselves), or it would loop forever
-    if data.get("sender_type") != "user":
-        return "ok", 200
-
-    text = (data.get("text") or "").strip()
-    if not text:  # image-only messages, etc.
-        return "ok", 200
-
-    name = data.get("name", "friend")
-    sender_id = data.get("sender_id") or name
-
-    # Remember every human message for context
-    history.append({"role": "user", "content": name + ": " + text})
-
-    # Close the conversation if the person went quiet for too long
-    if convo_user is not None and (started - convo_last_time) > CONVO_TIMEOUT:
-        end_conversation("timeout")
-
-    prompt = CHIME_IN_PROMPT
-    should_reply = False
-
-    if convo_user is not None:
-        # A conversation is open: only the person we're talking with gets answers
-        if sender_id == convo_user:
-            should_reply = True
-            convo_last_time = started
-            prompt = CONVO_PROMPT
-        else:
-            print("In conversation with " + convo_name + ", skipping " + name, flush=True)
-    else:
-        # No conversation: use the every-3-or-4-messages counter
-        messages_since_reply += 1
-        keyword_hit = has_trigger_word(text)
-        counter_hit = messages_since_reply >= next_reply_at
-
-        if counter_hit or keyword_hit:
-            should_reply = True
-            # Start a conversation with this person
-            convo_user = sender_id
-            convo_name = name
-            convo_last_time = started
-            convo_replies = 0
-            prompt = CONVO_PROMPT
-            print("Conversation started with " + name, flush=True)
-        else:
-            print(
-                "Skipped (" + str(messages_since_reply) + "/" + str(next_reply_at) + " messages)",
-                flush=True,
-            )
-
-    if not should_reply:
-        return "ok", 200
-
-    time.sleep(random.uniform(2, 4))  # feels natural
-    deadline = started + TIME_BUDGET
-    send(ai_reply(prompt, deadline))
-
-    convo_replies += 1
-    if convo_replies >= MAX_CONVO_REPLIES:
-        end_conversation("reply limit reached")
-
-    return "ok", 200
-
-
-@app.route("/", methods=["GET", "HEAD"])
-def health():
-    return "bot is alive", 200
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
