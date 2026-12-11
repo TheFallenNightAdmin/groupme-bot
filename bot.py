@@ -8,7 +8,7 @@ from flask import Flask, request
 
 app = Flask(__name__)
 
-BOT_ID = "bfe86b078ceb8fd52deb4b4f3c"
+BOT_ID = "2e1a4b02f855d6fe0e6bc8536f"
 
 # Set this in Render's Environment tab: OPENROUTER_API_KEY
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
