@@ -97,8 +97,12 @@ MUTE_MAX_MINUTES = 240
 # --------------------------------------------------
 # GROUP MODERATION (actual message deletion)
 # --------------------------------------------------
-# Set these in Render. Never put the access token in this file.
+# Set GROUPME_ADMIN_TOKEN and optionally GROUPME_ADMIN_TOKEN2 in Render.
+# Never put either access token in this file. Both token owners can moderate.
 GROUPME_ADMIN_TOKEN = os.environ.get("GROUPME_ADMIN_TOKEN", "").strip()
+GROUPME_ADMIN_TOKEN2 = os.environ.get("GROUPME_ADMIN_TOKEN2", "").strip()
+# Each token is privately associated with its own GroupMe account.
+GROUPME_ADMIN_TOKENS = [token for token in (GROUPME_ADMIN_TOKEN, GROUPME_ADMIN_TOKEN2) if token]
 MODERATOR_USER_ID = os.environ.get("MODERATOR_USER_ID", "").strip()
 MODERATION_STATE_FILE = os.environ.get("MODERATION_STATE_FILE", "moderation_state.json").strip()
 GROUPME_API_BASE = "https://api.groupme.com/v3"
@@ -2396,14 +2400,15 @@ def send_groupme(message):
 # GROUPME MODERATION
 # ==================================================
 
-def groupme_admin_request(method, path, **kwargs):
-    """Call GroupMe with the admin's private OAuth token in the header."""
-    if not GROUPME_ADMIN_TOKEN:
-        print("Moderation unavailable: GROUPME_ADMIN_TOKEN is not configured.")
+def groupme_admin_request(method, path, token=None, **kwargs):
+    """Call GroupMe with a private admin OAuth token; never log the token."""
+    token = token or (GROUPME_ADMIN_TOKENS[0] if GROUPME_ADMIN_TOKENS else "")
+    if not token:
+        print("Moderation unavailable: no GROUPME_ADMIN_TOKEN is configured.")
         return None
 
     headers = kwargs.pop("headers", {})
-    headers["X-Access-Token"] = GROUPME_ADMIN_TOKEN
+    headers["X-Access-Token"] = token
     headers.setdefault("Accept", "application/json")
 
     try:
@@ -2430,21 +2435,22 @@ def groupme_admin_request(method, path, **kwargs):
 
 
 def delete_groupme_message(group_id, message_id):
-    """Delete a member's just-posted message using the admin account."""
+    """Try both designated admin accounts to delete a silenced member's message."""
     if not group_id or not message_id:
         print("Cannot delete silenced message: missing group_id or message_id.")
         return False
-
-    # GroupMe's message-delete route is /conversations/{conversation_id}/messages/{message_id}.
-    # For group chats, the conversation_id is the group ID.
-    result = groupme_admin_request(
-        "DELETE",
-        f"/conversations/{group_id}/messages/{message_id}"
-    )
-    if result is None:
+    if not GROUPME_ADMIN_TOKENS:
+        print("Cannot delete silenced message: no admin token is configured.")
         return False
-    print(f"Deleted message {message_id} from silenced member in group {group_id}.")
-    return True
+
+    path = f"/conversations/{group_id}/messages/{message_id}"
+    for index, token in enumerate(GROUPME_ADMIN_TOKENS, start=1):
+        result = groupme_admin_request("DELETE", path, token=token)
+        if result is not None:
+            print(f"Deleted message {message_id} from silenced member in group {group_id} using admin credential {index}.")
+            return True
+    print(f"Both admin credentials failed to delete message {message_id} in group {group_id}.")
+    return False
 
 
 def extract_mentioned_user_ids(data):
@@ -2474,24 +2480,28 @@ def fetch_group_members(group_id):
     return group
 
 
-_authenticated_moderator_id = MODERATOR_USER_ID
+_authenticated_moderator_ids = set([MODERATOR_USER_ID]) if MODERATOR_USER_ID else set()
+_moderator_ids_loaded = False
 
 
-def get_moderator_user_id():
-    """Use an explicitly configured ID, or identify the token owner via /users/me."""
-    global _authenticated_moderator_id
-    if _authenticated_moderator_id:
-        return _authenticated_moderator_id
-    result = groupme_admin_request("GET", "/users/me")
-    if not isinstance(result, dict):
-        return ""
-    profile = result.get("response") if isinstance(result.get("response"), dict) else result
-    user_id = profile.get("id") if isinstance(profile, dict) else None
-    if user_id:
-        _authenticated_moderator_id = str(user_id)
-        print("Moderator account identified from the private GroupMe token.")
-        return _authenticated_moderator_id
-    return ""
+def get_moderator_user_ids():
+    """Identify both token owners; either account may moderate."""
+    global _moderator_ids_loaded
+    if _moderator_ids_loaded:
+        return set(_authenticated_moderator_ids)
+
+    for index, token in enumerate(GROUPME_ADMIN_TOKENS, start=1):
+        result = groupme_admin_request("GET", "/users/me", token=token)
+        if not isinstance(result, dict):
+            continue
+        profile = result.get("response") if isinstance(result.get("response"), dict) else result
+        user_id = profile.get("id") if isinstance(profile, dict) else None
+        if user_id:
+            _authenticated_moderator_ids.add(str(user_id))
+            print(f"Moderator account {index} identified from its private GroupMe token.")
+
+    _moderator_ids_loaded = True
+    return set(_authenticated_moderator_ids)
 
 
 def resolve_moderation_target(target_text, data, group_id):
@@ -2550,13 +2560,13 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id):
         return False
 
     # Consume the command even if it came from someone unauthorized.
-    authorized_moderator_id = get_moderator_user_id()
-    if not authorized_moderator_id or str(sender_id) != authorized_moderator_id:
+    authorized_moderator_ids = get_moderator_user_ids()
+    if not authorized_moderator_ids or str(sender_id) not in authorized_moderator_ids:
         print(f"Ignored moderation command from unauthorized user {sender_id}.")
         return True
 
-    if not GROUPME_ADMIN_TOKEN:
-        send_groupme("moderation isn't configured yet — the admin token is missing from Render.")
+    if not GROUPME_ADMIN_TOKENS:
+        send_groupme("moderation isn't configured yet — the admin tokens are missing from Render.")
         return True
 
     if not group_id:
@@ -2578,8 +2588,8 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id):
         send_groupme(str(target_name))
         return True
 
-    if target_id == authorized_moderator_id:
-        send_groupme("i can't silence the designated moderator.")
+    if target_id in authorized_moderator_ids:
+        send_groupme("i can't silence a designated moderator.")
         return True
 
     if action == "silence":
