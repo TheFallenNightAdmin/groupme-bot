@@ -4,6 +4,7 @@ import time
 import random
 import threading
 import json
+import hmac
 import requests
 
 from datetime import datetime, timezone
@@ -95,17 +96,49 @@ MUTE_DEFAULT_MINUTES = 30
 MUTE_MAX_MINUTES = 240
 
 # --------------------------------------------------
-# GROUP MODERATION (actual message deletion)
+# GROUP MODERATION + LOCKDOWN
 # --------------------------------------------------
-# Set GROUPME_ADMIN_TOKEN and optionally GROUPME_ADMIN_TOKEN2 in Render.
-# Never put either access token in this file. Both token owners can moderate.
+# LOCKDOWN: only the account that owns GROUPME_ADMIN_TOKEN (the original
+# dev) can use "hax silence", "hax unsilence", "hax silenced" and
+# "hax lockdown". Nobody else can, no matter what they type or forge.
+#
+# GROUPME_ADMIN_TOKEN2 is only a BACKUP credential the bot may use to
+# delete messages. Its owner does NOT get any commands.
+#
+# Never put tokens in this file. Set them in Render's Environment tab.
 GROUPME_ADMIN_TOKEN = os.environ.get("GROUPME_ADMIN_TOKEN", "").strip()
 GROUPME_ADMIN_TOKEN2 = os.environ.get("GROUPME_ADMIN_TOKEN2", "").strip()
-# Each token is privately associated with its own GroupMe account.
-GROUPME_ADMIN_TOKENS = [token for token in (GROUPME_ADMIN_TOKEN, GROUPME_ADMIN_TOKEN2) if token]
-MODERATOR_USER_ID = os.environ.get("MODERATOR_USER_ID", "").strip()
-MODERATION_STATE_FILE = os.environ.get("MODERATION_STATE_FILE", "moderation_state.json").strip()
+
+GROUPME_ADMIN_TOKENS = []
+for _token in (GROUPME_ADMIN_TOKEN, GROUPME_ADMIN_TOKEN2):
+    if _token:
+        GROUPME_ADMIN_TOKENS.append(_token)
+
 GROUPME_API_BASE = "https://api.groupme.com/v3"
+
+# Where the silenced-member list is saved. On Render's free plan the disk
+# is wiped on every restart/deploy; use a Render Disk and point this at it
+# (for example /data/moderation_state.json) to keep the list.
+MODERATION_STATE_FILE = os.environ.get(
+    "MODERATION_STATE_FILE", "moderation_state.json"
+).strip()
+
+# Optional but recommended: a secret string that becomes part of the
+# callback URL (/hook/<secret>). When set, requests to plain "/" are ignored,
+# so nobody who finds your Render URL can send fake messages to the bot.
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+
+# How long the bot remembers which account owns a token before re-checking.
+ACCOUNT_RECHECK_SECONDS = 6 * 3600
+ACCOUNT_RETRY_SECONDS = 60
+
+# Kicking asks for a confirmation so a typo can't remove the wrong person.
+KICK_CONFIRM_SECONDS = 60
+
+# 'hax lockdown sequence' makes the chat read-only for this many minutes
+# unless the dev gives a number (hax lockdown sequence 30).
+LOCKDOWN_DEFAULT_MINUTES = 15
+LOCKDOWN_MAX_MINUTES = 120
 
 
 # ==================================================
@@ -152,47 +185,67 @@ processed_message_ids = set()
 
 state_lock = threading.RLock()
 
-# {group_id: {user_id: nickname}}. Persisted to MODERATION_STATE_FILE.
+# {group_id: {user_id: nickname}}. Saved to MODERATION_STATE_FILE.
 silenced_users = {}
 
 
 def load_moderation_state():
-    """Load silenced-member lists from the configured JSON state file."""
+    """Load the silenced-member list from the state file."""
     global silenced_users
+
     try:
         with open(MODERATION_STATE_FILE, "r", encoding="utf-8") as handle:
             loaded = json.load(handle)
+
         if isinstance(loaded, dict):
-            silenced_users = {
-                str(group_id): {str(uid): str(name) for uid, name in users.items()}
-                for group_id, users in loaded.items() if isinstance(users, dict)
-            }
-        print(f"Moderation state loaded: {sum(len(v) for v in silenced_users.values())} silenced member(s).")
+            cleaned = {}
+
+            for group_id, users in loaded.items():
+                if isinstance(users, dict):
+                    cleaned[str(group_id)] = {
+                        str(uid): str(name) for uid, name in users.items()
+                    }
+
+            silenced_users = cleaned
+
+        count = sum(len(users) for users in silenced_users.values())
+        print(f"Moderation state loaded: {count} silenced member(s).")
+
     except FileNotFoundError:
         print("No saved moderation state yet; starting with an empty silenced list.")
+
     except Exception as error:
         print("Could not load moderation state:", repr(error))
 
 
 def save_moderation_state():
-    """Atomically save moderation state. Call with state_lock held."""
+    """Save the silenced list safely. Call with state_lock held."""
     temp_path = MODERATION_STATE_FILE + ".tmp"
+
     try:
         with open(temp_path, "w", encoding="utf-8") as handle:
             json.dump(silenced_users, handle, ensure_ascii=False, indent=2)
+
         os.replace(temp_path, MODERATION_STATE_FILE)
         return True
+
     except Exception as error:
         print("Could not save moderation state:", repr(error))
+
         try:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
         except OSError:
             pass
+
         return False
 
 
 load_moderation_state()
+
+lockdown_until = {}      # group_id -> time the chat lockdown ends
+pending_kicks = {}       # group_id -> kick waiting for 'hax kick confirm'
+delete_warned = set()    # groups already warned about failed deletes
 
 cooldown_until = 0
 muted_until = 0
@@ -2397,14 +2450,28 @@ def send_groupme(message):
 
 
 # ==================================================
-# GROUPME MODERATION
+# GROUPME MODERATION + LOCKDOWN
 # ==================================================
+# THE LOCKDOWN SEQUENCE (every moderation command must pass ALL of these):
+#   1. The dev account is looked up from GROUPME_ADMIN_TOKEN. If GroupMe
+#      can't confirm it, everyone is locked out (fail closed).
+#   2. The sender must BE that dev account. Anyone else is silently ignored.
+#   3. GroupMe itself must confirm this exact message exists, from the dev,
+#      with this exact text (this blocks forged webhook requests).
+#   4. Only then does the command run. Targets come from GroupMe's copy of
+#      the message, never from the raw webhook data.
+# The dev and the backup admin account can never be silenced or kicked.
+
+_account_ids = {}          # token -> (user_id, time checked)
+_account_failed_at = {}    # token -> time of last failed lookup
+
 
 def groupme_admin_request(method, path, token=None, **kwargs):
-    """Call GroupMe with a private admin OAuth token; never log the token."""
-    token = token or (GROUPME_ADMIN_TOKENS[0] if GROUPME_ADMIN_TOKENS else "")
+    """Call GroupMe with an admin token. The token is never printed."""
+    token = token or GROUPME_ADMIN_TOKEN
+
     if not token:
-        print("Moderation unavailable: no GROUPME_ADMIN_TOKEN is configured.")
+        print("Moderation unavailable: GROUPME_ADMIN_TOKEN is not set.")
         return None
 
     headers = kwargs.pop("headers", {})
@@ -2419,208 +2486,605 @@ def groupme_admin_request(method, path, token=None, **kwargs):
             timeout=12,
             **kwargs
         )
+
         if response.status_code not in (200, 201, 202, 204):
-            # Do not print request headers or token.
             print(f"GroupMe moderation API error: {response.status_code} {response.text[:300]}")
             return None
+
         if response.status_code == 204 or not response.text.strip():
             return {}
+
         try:
             return response.json()
         except ValueError:
             return {}
+
     except requests.exceptions.RequestException as error:
         print("GroupMe moderation connection error:", repr(error))
         return None
 
 
+def get_account_id(token):
+    """Which GroupMe account owns this token? Cached, None if unknown."""
+    if not token:
+        return None
+
+    now = time.time()
+    cached = _account_ids.get(token)
+
+    if cached and now - cached[1] < ACCOUNT_RECHECK_SECONDS:
+        return cached[0]
+
+    if now - _account_failed_at.get(token, 0) < ACCOUNT_RETRY_SECONDS:
+        return None
+
+    result = groupme_admin_request("GET", "/users/me", token=token)
+    profile = None
+
+    if isinstance(result, dict):
+        profile = result.get("response") if isinstance(result.get("response"), dict) else result
+
+    user_id = profile.get("id") if isinstance(profile, dict) else None
+
+    if user_id:
+        _account_ids[token] = (str(user_id), now)
+        _account_failed_at.pop(token, None)
+        return str(user_id)
+
+    # Could not confirm: forget the old answer so we fail closed.
+    _account_ids.pop(token, None)
+    _account_failed_at[token] = now
+    return None
+
+
+def get_dev_user_id():
+    """The ONLY account allowed to moderate: the owner of GROUPME_ADMIN_TOKEN."""
+    return get_account_id(GROUPME_ADMIN_TOKEN)
+
+
+def get_protected_user_ids():
+    """Accounts that can never be silenced: the dev and the backup admin."""
+    protected = set()
+
+    for token in GROUPME_ADMIN_TOKENS:
+        user_id = get_account_id(token)
+
+        if user_id:
+            protected.add(user_id)
+
+    return protected
+
+
+def fetch_verified_message(group_id, message_id, sender_id, text=None):
+    """Ask GroupMe for its own copy of this message and confirm it matches.
+
+    Returns GroupMe's message record, or None if it can't be confirmed.
+    This is what stops fake webhook requests from triggering anything.
+    """
+    if not group_id or not message_id or not GROUPME_ADMIN_TOKENS:
+        return None
+
+    for attempt in range(2):
+        for token in GROUPME_ADMIN_TOKENS:
+            result = groupme_admin_request(
+                "GET",
+                f"/groups/{group_id}/messages",
+                token=token,
+                params={"limit": 25}
+            )
+
+            if not isinstance(result, dict):
+                continue
+
+            body = result.get("response") if isinstance(result.get("response"), dict) else result
+            messages = body.get("messages") if isinstance(body, dict) else None
+
+            if not isinstance(messages, list):
+                continue
+
+            for item in messages:
+                if not isinstance(item, dict):
+                    continue
+
+                if str(item.get("id")) != str(message_id):
+                    continue
+
+                if str(item.get("user_id")) != str(sender_id):
+                    return None
+
+                if text is not None and (item.get("text") or "").strip() != text.strip():
+                    return None
+
+                return item
+
+            break  # GroupMe answered, but the message isn't there (yet)
+
+        if attempt == 0:
+            time.sleep(0.8)
+
+    return None
+
+
 def delete_groupme_message(group_id, message_id):
-    """Try both designated admin accounts to delete a silenced member's message."""
+    """Delete a silenced member's message (tries the dev token, then the backup)."""
     if not group_id or not message_id:
         print("Cannot delete silenced message: missing group_id or message_id.")
         return False
+
     if not GROUPME_ADMIN_TOKENS:
         print("Cannot delete silenced message: no admin token is configured.")
         return False
 
     path = f"/conversations/{group_id}/messages/{message_id}"
+
     for index, token in enumerate(GROUPME_ADMIN_TOKENS, start=1):
         result = groupme_admin_request("DELETE", path, token=token)
+
         if result is not None:
-            print(f"Deleted message {message_id} from silenced member in group {group_id} using admin credential {index}.")
+            print(f"Deleted message {message_id} in group {group_id} using admin credential {index}.")
             return True
-    print(f"Both admin credentials failed to delete message {message_id} in group {group_id}.")
+
+    print(f"Admin credentials failed to delete message {message_id} in group {group_id}.")
     return False
 
 
-def extract_mentioned_user_ids(data):
-    """Read GroupMe mention IDs from webhook attachment payloads."""
+def extract_mentioned_user_ids(message_record):
+    """Read mention IDs from GroupMe's own copy of the message."""
     found = []
-    attachments = data.get("attachments") or []
+    attachments = (message_record or {}).get("attachments") or []
+
     if isinstance(attachments, list):
         for attachment in attachments:
             if not isinstance(attachment, dict):
                 continue
+
             if attachment.get("type") == "mentions":
                 ids = attachment.get("user_ids") or []
+
                 if isinstance(ids, list):
-                    found.extend(str(uid) for uid in ids if uid)
-    # Keep order while removing duplicates.
+                    for uid in ids:
+                        if uid:
+                            found.append(str(uid))
+
     return list(dict.fromkeys(found))
 
 
-def fetch_group_members(group_id):
-    """Fetch roster for nickname resolution and owner protection."""
+def fetch_group(group_id):
     result = groupme_admin_request("GET", f"/groups/{group_id}")
+
     if not isinstance(result, dict):
         return None
+
     group = result.get("response") if isinstance(result.get("response"), dict) else result
-    if not isinstance(group, dict):
-        return None
-    return group
+    return group if isinstance(group, dict) else None
 
 
-_authenticated_moderator_ids = set([MODERATOR_USER_ID]) if MODERATOR_USER_ID else set()
-_moderator_ids_loaded = False
+def resolve_moderation_target(target_text, verified_message, group_id):
+    """Find ONE target: a GroupMe @mention, a numeric ID, or an exact nickname."""
+    mentioned_ids = extract_mentioned_user_ids(verified_message)
 
-
-def get_moderator_user_ids():
-    """Identify both token owners; either account may moderate."""
-    global _moderator_ids_loaded
-    if _moderator_ids_loaded:
-        return set(_authenticated_moderator_ids)
-
-    for index, token in enumerate(GROUPME_ADMIN_TOKENS, start=1):
-        result = groupme_admin_request("GET", "/users/me", token=token)
-        if not isinstance(result, dict):
-            continue
-        profile = result.get("response") if isinstance(result.get("response"), dict) else result
-        user_id = profile.get("id") if isinstance(profile, dict) else None
-        if user_id:
-            _authenticated_moderator_ids.add(str(user_id))
-            print(f"Moderator account {index} identified from its private GroupMe token.")
-
-    _moderator_ids_loaded = True
-    return set(_authenticated_moderator_ids)
-
-
-def resolve_moderation_target(target_text, data, group_id):
-    """Resolve one target from a GroupMe mention, numeric ID, or exact nickname."""
-    mentioned_ids = extract_mentioned_user_ids(data)
     if len(mentioned_ids) == 1:
         return mentioned_ids[0], (target_text or "member").strip()
+
     if len(mentioned_ids) > 1:
-        return None, "Please target only one member at a time."
+        return None, "please target only one member at a time."
 
     target = (target_text or "").strip().strip(" \t\r\n,:")
     target = re.sub(r"^@", "", target).strip()
+
     if not target:
-        return None, "Mention one member or provide their exact nickname."
+        return None, "mention one member or give me their exact nickname."
+
     if target.isdigit():
         return target, target
 
-    group = fetch_group_members(group_id)
-    if not group:
-        return None, "I couldn't load the group roster to find that nickname."
+    group = fetch_group(group_id)
 
-    members = group.get("members") or []
+    if not group:
+        return None, "i couldn't load the group roster to find that nickname."
+
     matches = []
     target_folded = target.casefold()
-    for member in members:
+
+    for member in group.get("members") or []:
         if not isinstance(member, dict):
             continue
+
         nickname = str(member.get("nickname") or member.get("name") or "")
+
         if nickname.casefold() == target_folded:
             user_id = member.get("user_id") or member.get("id")
+
             if user_id:
                 matches.append((str(user_id), nickname or target))
 
     if len(matches) == 1:
         return matches[0]
+
     if len(matches) > 1:
-        return None, "That nickname matches more than one member. Use an @mention instead."
-    return None, f"I couldn't find '{target}' in this group. Try an @mention or their GroupMe user ID."
+        return None, "that nickname matches more than one member. use an @mention instead."
+
+    return None, f"i couldn't find '{target}' in this group. try an @mention or their user id."
+
+
+def find_membership_id(group, user_id):
+    """GroupMe removes members by membership id, which differs from user id."""
+    for member in group.get("members") or []:
+        if isinstance(member, dict) and str(member.get("user_id")) == str(user_id):
+            membership_id = member.get("id")
+            return str(membership_id) if membership_id else None
+
+    return None
+
+
+def remove_group_member(group_id, membership_id):
+    """Remove a member from the group (the token's account must be an admin)."""
+    for index, token in enumerate(GROUPME_ADMIN_TOKENS, start=1):
+        result = groupme_admin_request(
+            "POST",
+            f"/groups/{group_id}/members/{membership_id}/remove",
+            token=token
+        )
+
+        if result is not None:
+            print(f"Removed membership {membership_id} from group {group_id} using admin credential {index}.")
+            return True
+
+    print(f"Admin credentials failed to remove membership {membership_id} from group {group_id}.")
+    return False
+
+
+# ---------- chat lockdown (read-only mode) ----------
+
+def group_in_lockdown(group_id):
+    if not group_id:
+        return False
+
+    with state_lock:
+        expires = lockdown_until.get(group_id)
+
+    return expires is not None and time.time() < expires
+
+
+def lockdown_minutes_left(group_id):
+    with state_lock:
+        expires = lockdown_until.get(group_id, 0)
+
+    return max(0, int((expires - time.time()) / 60) + 1)
+
+
+def _lift_lockdown_if_expired(group_id, expected_expiry):
+    with state_lock:
+        if lockdown_until.get(group_id) != expected_expiry:
+            return  # it was ended early or replaced
+
+        lockdown_until.pop(group_id, None)
+
+    print(f"Lockdown expired in group {group_id}.")
+    send_groupme("🔓 lockdown lifted. chat is open again.")
+
+
+def start_group_lockdown(group_id, minutes):
+    seconds = minutes * 60
+    expires = time.time() + seconds
+
+    with state_lock:
+        lockdown_until[group_id] = expires
+        delete_warned.discard(group_id)
+
+    timer = threading.Timer(seconds + 1, _lift_lockdown_if_expired, args=(group_id, expires))
+    timer.daemon = True
+    timer.start()
+
+
+def end_group_lockdown(group_id):
+    with state_lock:
+        return lockdown_until.pop(group_id, None) is not None
+
+
+def delete_verified_message(group_id, message_id, sender_id, reason):
+    """Confirm with GroupMe that the message is real and from sender_id, then delete it."""
+    if not fetch_verified_message(group_id, message_id, sender_id):
+        print(f"SECURITY: couldn't confirm a message ({reason}) with GroupMe. Ignored.")
+        return False
+
+    if delete_groupme_message(group_id, message_id):
+        return True
+
+    print(f"FAILED to delete message {message_id} ({reason}).")
+
+    with state_lock:
+        first_time = group_id not in delete_warned
+        delete_warned.add(group_id)
+
+    if first_time:
+        send_groupme(
+            "i couldn't delete that message. the dev account needs to be an "
+            "admin here, and 'delete message mode' can't be set to nobody."
+        )
+
+    return False
 
 
 def parse_moderation_command(message):
-    """Return ('silence'|'unsilence'|'list', target) for Hax moderation commands."""
+    """Returns (action, argument) for dev-only commands, or (None, None).
+
+    silence / unsilence <member>      silenced members' messages get deleted
+    silenced                          show the silenced list
+    kick | remove <member>            remove a member (asks for confirmation)
+    kick confirm / kick cancel        finish or back out of a pending kick
+    lockdown                          show status
+    lockdown sequence [minutes]       chat goes read-only, Hax goes quiet
+    lockdown end                      lift the lockdown early
+    """
     text = (message or "").strip()
+
     if re.fullmatch(r"hax\s+(?:show\s+)?silenced", text, re.IGNORECASE):
         return "list", None
+
+    match = re.fullmatch(
+        r"hax\s+lockdown\s+sequence(?:\s+(\d{1,3}))?(?:\s*(?:m|min|mins|minutes))?",
+        text, re.IGNORECASE
+    )
+
+    if match:
+        return "lockdown_start", match.group(1)
+
+    if re.fullmatch(r"hax\s+lockdown\s+(?:end|lift|off|stop|over)", text, re.IGNORECASE):
+        return "lockdown_end", None
+
+    if re.fullmatch(r"hax\s+lockdown(?:\s+status)?", text, re.IGNORECASE):
+        return "status", None
+
+    if re.fullmatch(r"hax\s+(?:kick|remove)\s+confirm", text, re.IGNORECASE):
+        return "kick_confirm", None
+
+    if re.fullmatch(r"hax\s+(?:kick|remove)\s+cancel", text, re.IGNORECASE):
+        return "kick_cancel", None
+
+    match = re.match(r"^hax\s+(kick|remove)\s+(.+?)\s*$", text, re.IGNORECASE)
+
+    if match:
+        return "kick", match.group(2)
+
     match = re.match(r"^hax\s+(silence|unsilence)\s+(.+?)\s*$", text, re.IGNORECASE)
+
     if match:
         return match.group(1).lower(), match.group(2)
+
     return None, None
 
 
+def clean_display_name(name):
+    return re.sub(r"^@", "", str(name or "").strip()) or "that member"
+
+
 def handle_moderation_command(data, message, sender_id, sender_name, group_id):
-    """Only the configured moderator can change the silenced-member list."""
-    action, target_text = parse_moderation_command(message)
+    """Run a moderation command if the sender passes the lockdown sequence.
+
+    Returns True if the message was a moderation command (so the normal
+    chat bot ignores it), whether or not it was allowed.
+    """
+    action, argument = parse_moderation_command(message)
+
     if not action:
         return False
 
-    # Consume the command even if it came from someone unauthorized.
-    authorized_moderator_ids = get_moderator_user_ids()
-    if not authorized_moderator_ids or str(sender_id) not in authorized_moderator_ids:
-        print(f"Ignored moderation command from unauthorized user {sender_id}.")
+    # ---- LOCKDOWN STEP 1: who is the dev? (fail closed) ----
+    dev_id = get_dev_user_id()
+
+    if not dev_id:
+        print("SECURITY: moderation command ignored because the dev account "
+              "could not be confirmed (set GROUPME_ADMIN_TOKEN).")
         return True
 
-    if not GROUPME_ADMIN_TOKENS:
-        send_groupme("moderation isn't configured yet — the admin tokens are missing from Render.")
+    # ---- LOCKDOWN STEP 2: the sender must be the dev ----
+    if str(sender_id) != dev_id:
+        print(f"SECURITY: blocked '{action}' attempt from {sender_name} ({sender_id}).")
         return True
 
+    # ---- LOCKDOWN STEP 3: GroupMe must confirm this exact message ----
+    verified = fetch_verified_message(group_id, data.get("id"), sender_id, message)
+
+    if not verified:
+        print("SECURITY: moderation command failed verification with GroupMe "
+              "(possible forged request). Ignored.")
+        return True
+
+    # ---- LOCKDOWN STEP 4: run the command ----
     if not group_id:
-        send_groupme("i couldn't identify which group this command came from 😭")
+        send_groupme("i couldn't tell which group that came from 😭")
         return True
 
+    group_key = str(group_id)
+
+    # ----- status -----
+    if action == "status":
+        with state_lock:
+            count = len(silenced_users.get(group_key, {}))
+
+        print("Lockdown status requested: dev confirmed, "
+              f"backup token {'set' if GROUPME_ADMIN_TOKEN2 else 'not set'}, "
+              f"webhook secret {'on' if WEBHOOK_SECRET else 'off'}.")
+
+        if group_in_lockdown(group_key):
+            chat_state = f"ON ({lockdown_minutes_left(group_key)} min left)"
+        else:
+            chat_state = "off"
+
+        send_groupme(
+            "dev-only controls are locked. "
+            f"silenced here: {count}. chat lockdown: {chat_state}."
+        )
+        return True
+
+    # ----- the lockdown sequence -----
+    if action == "lockdown_start":
+        minutes = LOCKDOWN_DEFAULT_MINUTES
+
+        if argument:
+            minutes = int(argument)
+
+        minutes = max(1, min(minutes, LOCKDOWN_MAX_MINUTES))
+        start_group_lockdown(group_key, minutes)
+
+        print(f"Dev started a {minutes} minute lockdown in group {group_key}.")
+
+        send_groupme(
+            "🔒 lockdown sequence initiated\n"
+            "- hax is muted\n"
+            f"- chat is read-only for {minutes} min (admins can still post)\n"
+            "- the dev can lift it early with 'hax lockdown end'"
+        )
+        return True
+
+    if action == "lockdown_end":
+        if end_group_lockdown(group_key):
+            print(f"Dev ended the lockdown in group {group_key}.")
+            send_groupme("🔓 lockdown lifted. chat is open again.")
+        else:
+            send_groupme("there's no lockdown running right now.")
+
+        return True
+
+    # ----- silenced list -----
     if action == "list":
         with state_lock:
-            entries = dict(silenced_users.get(str(group_id), {}))
+            entries = dict(silenced_users.get(group_key, {}))
+
         if not entries:
             send_groupme("nobody is silenced in this group right now.")
         else:
-            names = [name or uid for uid, name in entries.items()]
-            send_groupme("silenced members: " + ", ".join(names)[:850])
+            names = []
+
+            for uid, name in entries.items():
+                names.append(name or uid)
+
+            send_groupme(("silenced members: " + ", ".join(names))[:900])
+
         return True
 
-    target_id, target_name = resolve_moderation_target(target_text, data, str(group_id))
+    # ----- kick: confirm / cancel -----
+    if action == "kick_cancel":
+        with state_lock:
+            existed = pending_kicks.pop(group_key, None) is not None
+
+        send_groupme("kick cancelled." if existed else "there's no kick waiting for confirmation.")
+        return True
+
+    if action == "kick_confirm":
+        with state_lock:
+            pending = pending_kicks.pop(group_key, None)
+
+        if not pending or time.time() > pending["expires"]:
+            send_groupme("there's nothing to confirm. start with 'hax kick @name' (it expires after "
+                         f"{KICK_CONFIRM_SECONDS} seconds).")
+            return True
+
+        # Re-check right before acting.
+        if pending["user_id"] in get_protected_user_ids():
+            send_groupme("i can't kick the dev or a bot admin account.")
+            return True
+
+        if not remove_group_member(group_key, pending["membership_id"]):
+            send_groupme("i couldn't remove them. the dev account has to be an admin or owner "
+                         "of this group. check the render logs for details.")
+            return True
+
+        with state_lock:
+            group_users = silenced_users.get(group_key, {})
+
+            if group_users.pop(pending["user_id"], None) is not None:
+                if not group_users:
+                    silenced_users.pop(group_key, None)
+
+                save_moderation_state()
+
+        print(f"Dev kicked user {pending['user_id']} from group {group_key}.")
+        send_groupme(f"{pending['name']} has been removed from the group.")
+        return True
+
+    # ----- everything below needs a target member -----
+    target_id, target_name = resolve_moderation_target(argument, verified, group_key)
+
     if not target_id:
         send_groupme(str(target_name))
         return True
 
-    if target_id in authorized_moderator_ids:
-        send_groupme("i can't silence a designated moderator.")
+    target_name = clean_display_name(target_name)
+
+    if target_id in get_protected_user_ids():
+        send_groupme("i can't silence or kick the dev or a bot admin account.")
         return True
 
+    # ----- kick: step 1, ask for confirmation -----
+    if action == "kick":
+        group = fetch_group(group_key)
+
+        if not group:
+            send_groupme("i couldn't load the group roster 😭")
+            return True
+
+        if target_id == str(group.get("creator_user_id") or ""):
+            send_groupme("the group creator can't be removed.")
+            return True
+
+        membership_id = find_membership_id(group, target_id)
+
+        if not membership_id:
+            send_groupme(f"{target_name} isn't in this group.")
+            return True
+
+        with state_lock:
+            pending_kicks[group_key] = {
+                "user_id": target_id,
+                "name": target_name,
+                "membership_id": membership_id,
+                "expires": time.time() + KICK_CONFIRM_SECONDS,
+            }
+
+        send_groupme(
+            f"kick {target_name}? say 'hax kick confirm' within {KICK_CONFIRM_SECONDS} seconds, "
+            "or 'hax kick cancel' to back out."
+        )
+        return True
+
+    # ----- silence / unsilence -----
     if action == "silence":
         with state_lock:
-            group_users = silenced_users.setdefault(str(group_id), {})
-            already_silenced = target_id in group_users
-            group_users[target_id] = str(target_name)
+            group_users = silenced_users.setdefault(group_key, {})
+            already = target_id in group_users
+            group_users[target_id] = target_name
             saved = save_moderation_state()
+
         if not saved:
-            send_groupme("i couldn't save that moderation change. check the Render disk/state-file settings.")
-        elif already_silenced:
-            send_groupme(f"{target_name} is already silenced. new messages from them will be deleted.")
+            send_groupme("i couldn't save that change. check the state file / disk settings in render.")
+        elif already:
+            send_groupme(f"{target_name} is already silenced. their new messages will be deleted.")
         else:
             send_groupme(f"{target_name} is now silenced. their new messages will be deleted automatically.")
-        print(f"{sender_name} silenced user {target_id} in group {group_id}.")
+
+        print(f"Dev silenced user {target_id} in group {group_key}.")
         return True
 
     if action == "unsilence":
         with state_lock:
-            group_users = silenced_users.setdefault(str(group_id), {})
+            group_users = silenced_users.setdefault(group_key, {})
             existed = group_users.pop(target_id, None) is not None
+
             if not group_users:
-                silenced_users.pop(str(group_id), None)
+                silenced_users.pop(group_key, None)
+
             saved = save_moderation_state()
+
         if not saved:
-            send_groupme("i couldn't save that moderation change. check the Render disk/state-file settings.")
+            send_groupme("i couldn't save that change. check the state file / disk settings in render.")
         elif existed:
             send_groupme(f"{target_name} has been unsilenced. their messages will stay up now.")
         else:
             send_groupme(f"{target_name} wasn't on the silenced list.")
-        print(f"{sender_name} unsilenced user {target_id} in group {group_id}.")
+
+        print(f"Dev unsilenced user {target_id} in group {group_key}.")
         return True
 
     return False
@@ -2657,7 +3121,29 @@ def health():
 
 
 @app.route("/", methods=["POST"])
-def webhook():
+def webhook_open():
+    # With WEBHOOK_SECRET set, only /hook/<secret> is accepted. Plain "/"
+    # is ignored so nobody can send the bot fake messages.
+    if WEBHOOK_SECRET:
+        print("SECURITY: ignored a POST to / because WEBHOOK_SECRET is set.")
+        return "", 200
+
+    return handle_webhook()
+
+
+@app.route("/hook/<secret>", methods=["POST"])
+def webhook_locked(secret):
+    if not WEBHOOK_SECRET:
+        return "", 404
+
+    if not hmac.compare_digest(secret.encode("utf-8"), WEBHOOK_SECRET.encode("utf-8")):
+        print("SECURITY: rejected a webhook request with the wrong secret.")
+        return "", 404
+
+    return handle_webhook()
+
+
+def handle_webhook():
     global muted_until, last_reply_time, last_replied_to, message_counter
 
     data = request.get_json(silent=True) or {}
@@ -2685,14 +3171,23 @@ def webhook():
             print("Duplicate message ignored.")
             return "", 200
 
-        # A silenced member's message is deleted before Hax processes or replies to it.
         is_silenced = sender_id in silenced_users.get(group_id, {})
 
+    # A silenced member's message is deleted before Hax reads or answers it.
+    # GroupMe must confirm the message is really theirs first, so a fake
+    # request can't be used to delete someone else's message.
     if is_silenced:
-        deleted = delete_groupme_message(group_id, message_id)
-        if not deleted:
-            print(f"FAILED to delete message {message_id} from silenced member {sender_id}.")
+        delete_verified_message(group_id, message_id, sender_id, "silenced member")
         return "", 200
+
+    # During a chat lockdown, everyone except the admin accounts is read-only.
+    # (If the admin accounts can't be confirmed, nothing is deleted.)
+    if group_in_lockdown(group_id):
+        admins = get_protected_user_ids()
+
+        if admins and sender_id not in admins:
+            delete_verified_message(group_id, message_id, sender_id, "lockdown")
+            return "", 200
 
     with state_lock:
         add_to_history(sender_id, sender_name, message)
@@ -2705,13 +3200,18 @@ def webhook():
             topic_words.append((keyword_now, message_counter))
 
     # ----------------------------------------------
-    # Admin-only member silence commands
+    # Dev-only moderation commands (the lockdown sequence)
     # ----------------------------------------------
     if handle_moderation_command(data, message, sender_id, sender_name, group_id):
         return "", 200
 
+    # While the chat is locked down, Hax stays quiet.
+    if group_in_lockdown(group_id):
+        print("Lockdown active, Hax staying quiet.")
+        return "", 200
+
     # ----------------------------------------------
-    # Hax's own mute / unmute commands
+    # Mute / unmute commands
     # ----------------------------------------------
     command, minutes = parse_command(message)
 
@@ -2830,6 +3330,11 @@ def webhook():
 # ==================================================
 # STARTUP
 # ==================================================
+
+print("Lockdown: "
+      + ("dev token set" if GROUPME_ADMIN_TOKEN else "NO dev token (moderation disabled)")
+      + ", backup token " + ("set" if GROUPME_ADMIN_TOKEN2 else "not set")
+      + ", webhook secret " + ("ON" if WEBHOOK_SECRET else "off") + ".")
 
 if __name__ == "__main__":
     app.run(
