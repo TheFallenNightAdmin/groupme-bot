@@ -7,6 +7,7 @@ import json
 import hmac
 import requests
 
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 from collections import defaultdict, deque
 from flask import Flask, request
@@ -135,10 +136,36 @@ ACCOUNT_RETRY_SECONDS = 60
 # Kicking asks for a confirmation so a typo can't remove the wrong person.
 KICK_CONFIRM_SECONDS = 60
 
-# 'hax lockdown sequence' makes the chat read-only for this many minutes
-# unless the dev gives a number (hax lockdown sequence 30).
-LOCKDOWN_DEFAULT_MINUTES = 15
-LOCKDOWN_MAX_MINUTES = 120
+# 'hax lockdown sequence' takes everyone else's access to Hax away: Hax
+# only listens to the dev (the owner of GROUPME_ADMIN_TOKEN) until the dev
+# says 'hax lockdown end'. Set LOCKDOWN_ON_START=1 in Render to make the bot
+# start locked down every time it boots (useful because Render's free plan
+# forgets saved files when it restarts).
+LOCKDOWN_ON_START = os.environ.get("LOCKDOWN_ON_START", "").strip().lower() in ("1", "true", "yes")
+
+# --------------------------------------------------
+# LINK FILTER
+# --------------------------------------------------
+# Messages with links that aren't music links are deleted automatically.
+# Set LINK_FILTER=off in Render to turn this off without editing the file.
+LINK_FILTER_ENABLED = os.environ.get("LINK_FILTER", "on").strip().lower() not in ("0", "off", "false", "no")
+
+# Post a short heads-up when a message is removed (at most once per minute).
+LINK_NOTICE_ENABLED = True
+LINK_NOTICE_COOLDOWN = 60
+
+# A link is allowed if its site is one of these (subdomains count too).
+# YouTube is NOT on the list because most YouTube links aren't music.
+# Add "youtube.com" and "youtu.be" below if you want those allowed.
+ALLOWED_LINK_DOMAINS = [
+    "spotify.com", "spotify.link", "spoti.fi",
+    "soundcloud.com", "snd.sc",
+    "music.apple.com", "itunes.apple.com",
+    "music.youtube.com",
+    "tidal.com", "deezer.com", "bandcamp.com", "pandora.com",
+    "music.amazon.com", "audiomack.com", "mixcloud.com", "napster.com",
+    "song.link", "album.link", "odesli.co",
+]
 
 
 # ==================================================
@@ -185,22 +212,35 @@ processed_message_ids = set()
 
 state_lock = threading.RLock()
 
+# True while the bot is locked down: it only listens to the dev.
+lockdown_active = LOCKDOWN_ON_START
+
 # {group_id: {user_id: nickname}}. Saved to MODERATION_STATE_FILE.
 silenced_users = {}
 
 
 def load_moderation_state():
-    """Load the silenced-member list from the state file."""
-    global silenced_users
+    """Load the silenced list and the lockdown flag from the state file."""
+    global silenced_users, lockdown_active
 
     try:
         with open(MODERATION_STATE_FILE, "r", encoding="utf-8") as handle:
             loaded = json.load(handle)
 
-        if isinstance(loaded, dict):
+        silenced_raw = loaded
+
+        # Newer files look like {"version": 2, "silenced": {...}, "lockdown": true}.
+        # Older files are just the silenced list.
+        if isinstance(loaded, dict) and loaded.get("version") == 2:
+            silenced_raw = loaded.get("silenced") or {}
+
+            if loaded.get("lockdown"):
+                lockdown_active = True
+
+        if isinstance(silenced_raw, dict):
             cleaned = {}
 
-            for group_id, users in loaded.items():
+            for group_id, users in silenced_raw.items():
                 if isinstance(users, dict):
                     cleaned[str(group_id)] = {
                         str(uid): str(name) for uid, name in users.items()
@@ -209,7 +249,8 @@ def load_moderation_state():
             silenced_users = cleaned
 
         count = sum(len(users) for users in silenced_users.values())
-        print(f"Moderation state loaded: {count} silenced member(s).")
+        print(f"Moderation state loaded: {count} silenced member(s), "
+              f"lockdown {'ON' if lockdown_active else 'off'}.")
 
     except FileNotFoundError:
         print("No saved moderation state yet; starting with an empty silenced list.")
@@ -219,12 +260,18 @@ def load_moderation_state():
 
 
 def save_moderation_state():
-    """Save the silenced list safely. Call with state_lock held."""
+    """Save the silenced list and lockdown flag safely. Call with state_lock held."""
     temp_path = MODERATION_STATE_FILE + ".tmp"
 
     try:
+        payload = {
+            "version": 2,
+            "silenced": silenced_users,
+            "lockdown": bool(lockdown_active),
+        }
+
         with open(temp_path, "w", encoding="utf-8") as handle:
-            json.dump(silenced_users, handle, ensure_ascii=False, indent=2)
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
 
         os.replace(temp_path, MODERATION_STATE_FILE)
         return True
@@ -243,9 +290,9 @@ def save_moderation_state():
 
 load_moderation_state()
 
-lockdown_until = {}      # group_id -> time the chat lockdown ends
 pending_kicks = {}       # group_id -> kick waiting for 'hax kick confirm'
 delete_warned = set()    # groups already warned about failed deletes
+last_link_notice = 0.0   # when Hax last announced a removed link
 
 cooldown_until = 0
 muted_until = 0
@@ -2734,57 +2781,29 @@ def remove_group_member(group_id, membership_id):
     return False
 
 
-# ---------- chat lockdown (read-only mode) ----------
+# ---------- lockdown (only the dev gets access) ----------
 
-def group_in_lockdown(group_id):
-    if not group_id:
-        return False
+def is_locked_down():
+    with state_lock:
+        return bool(lockdown_active)
+
+
+def set_lockdown(active):
+    """Turn the lockdown on or off and save it. Returns (was_active, saved)."""
+    global lockdown_active
 
     with state_lock:
-        expires = lockdown_until.get(group_id)
+        was_active = bool(lockdown_active)
+        lockdown_active = bool(active)
+        saved = save_moderation_state()
 
-    return expires is not None and time.time() < expires
-
-
-def lockdown_minutes_left(group_id):
-    with state_lock:
-        expires = lockdown_until.get(group_id, 0)
-
-    return max(0, int((expires - time.time()) / 60) + 1)
+    return was_active, saved
 
 
-def _lift_lockdown_if_expired(group_id, expected_expiry):
-    with state_lock:
-        if lockdown_until.get(group_id) != expected_expiry:
-            return  # it was ended early or replaced
-
-        lockdown_until.pop(group_id, None)
-
-    print(f"Lockdown expired in group {group_id}.")
-    send_groupme("🔓 lockdown lifted. chat is open again.")
-
-
-def start_group_lockdown(group_id, minutes):
-    seconds = minutes * 60
-    expires = time.time() + seconds
-
-    with state_lock:
-        lockdown_until[group_id] = expires
-        delete_warned.discard(group_id)
-
-    timer = threading.Timer(seconds + 1, _lift_lockdown_if_expired, args=(group_id, expires))
-    timer.daemon = True
-    timer.start()
-
-
-def end_group_lockdown(group_id):
-    with state_lock:
-        return lockdown_until.pop(group_id, None) is not None
-
-
-def delete_verified_message(group_id, message_id, sender_id, reason):
-    """Confirm with GroupMe that the message is real and from sender_id, then delete it."""
-    if not fetch_verified_message(group_id, message_id, sender_id):
+def delete_verified_message(group_id, message_id, sender_id, reason, text=None):
+    """Confirm with GroupMe that the message is real (and, if text is given,
+    that it says this), then delete it."""
+    if not fetch_verified_message(group_id, message_id, sender_id, text):
         print(f"SECURITY: couldn't confirm a message ({reason}) with GroupMe. Ignored.")
         return False
 
@@ -2814,23 +2833,18 @@ def parse_moderation_command(message):
     kick | remove <member>            remove a member (asks for confirmation)
     kick confirm / kick cancel        finish or back out of a pending kick
     lockdown                          show status
-    lockdown sequence [minutes]       chat goes read-only, Hax goes quiet
-    lockdown end                      lift the lockdown early
+    lockdown sequence                 Hax only listens to the dev until given back
+    lockdown end | unlock             give everyone's access back
     """
     text = (message or "").strip()
 
     if re.fullmatch(r"hax\s+(?:show\s+)?silenced", text, re.IGNORECASE):
         return "list", None
 
-    match = re.fullmatch(
-        r"hax\s+lockdown\s+sequence(?:\s+(\d{1,3}))?(?:\s*(?:m|min|mins|minutes))?",
-        text, re.IGNORECASE
-    )
+    if re.fullmatch(r"hax\s+lockdown\s+sequence", text, re.IGNORECASE):
+        return "lockdown_start", None
 
-    if match:
-        return "lockdown_start", match.group(1)
-
-    if re.fullmatch(r"hax\s+lockdown\s+(?:end|lift|off|stop|over)", text, re.IGNORECASE):
+    if re.fullmatch(r"hax\s+(?:lockdown\s+(?:end|lift|off|stop|over)|unlock)", text, re.IGNORECASE):
         return "lockdown_end", None
 
     if re.fullmatch(r"hax\s+lockdown(?:\s+status)?", text, re.IGNORECASE):
@@ -2859,7 +2873,7 @@ def clean_display_name(name):
     return re.sub(r"^@", "", str(name or "").strip()) or "that member"
 
 
-def handle_moderation_command(data, message, sender_id, sender_name, group_id):
+def handle_moderation_command(data, message, sender_id, sender_name, group_id, pre_verified=None):
     """Run a moderation command if the sender passes the lockdown sequence.
 
     Returns True if the message was a moderation command (so the normal
@@ -2884,7 +2898,7 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id):
         return True
 
     # ---- LOCKDOWN STEP 3: GroupMe must confirm this exact message ----
-    verified = fetch_verified_message(group_id, data.get("id"), sender_id, message)
+    verified = pre_verified or fetch_verified_message(group_id, data.get("id"), sender_id, message)
 
     if not verified:
         print("SECURITY: moderation command failed verification with GroupMe "
@@ -2907,41 +2921,46 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id):
               f"backup token {'set' if GROUPME_ADMIN_TOKEN2 else 'not set'}, "
               f"webhook secret {'on' if WEBHOOK_SECRET else 'off'}.")
 
-        if group_in_lockdown(group_key):
-            chat_state = f"ON ({lockdown_minutes_left(group_key)} min left)"
+        if is_locked_down():
+            access = "LOCKED DOWN (hax only listens to the dev)"
         else:
-            chat_state = "off"
+            access = "open (hax listens to everyone)"
 
         send_groupme(
             "dev-only controls are locked. "
-            f"silenced here: {count}. chat lockdown: {chat_state}."
+            f"silenced here: {count}. access: {access}."
         )
         return True
 
     # ----- the lockdown sequence -----
     if action == "lockdown_start":
-        minutes = LOCKDOWN_DEFAULT_MINUTES
+        was_active, saved = set_lockdown(True)
 
-        if argument:
-            minutes = int(argument)
+        if not saved:
+            print("WARNING: couldn't save the lockdown flag; a restart would undo it.")
 
-        minutes = max(1, min(minutes, LOCKDOWN_MAX_MINUTES))
-        start_group_lockdown(group_key, minutes)
+        if was_active:
+            send_groupme("lockdown is already on. hax is only listening to the dev.")
+        else:
+            print(f"Dev started the lockdown (from group {group_key}).")
+            send_groupme(
+                "🔒 lockdown sequence initiated\n"
+                "- hax is now only listening to the dev\n"
+                "- everyone else's access is revoked until the dev gives it back\n"
+                "- the dev restores it with 'hax lockdown end'"
+            )
 
-        print(f"Dev started a {minutes} minute lockdown in group {group_key}.")
-
-        send_groupme(
-            "🔒 lockdown sequence initiated\n"
-            "- hax is muted\n"
-            f"- chat is read-only for {minutes} min (admins can still post)\n"
-            "- the dev can lift it early with 'hax lockdown end'"
-        )
         return True
 
     if action == "lockdown_end":
-        if end_group_lockdown(group_key):
-            print(f"Dev ended the lockdown in group {group_key}.")
-            send_groupme("🔓 lockdown lifted. chat is open again.")
+        was_active, saved = set_lockdown(False)
+
+        if not saved:
+            print("WARNING: couldn't save the lockdown flag.")
+
+        if was_active:
+            print(f"Dev ended the lockdown (from group {group_key}).")
+            send_groupme("🔓 access restored. hax is listening to everyone again.")
         else:
             send_groupme("there's no lockdown running right now.")
 
@@ -3091,6 +3110,90 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id):
 
 
 # ==================================================
+# LINK FILTER (music links only)
+# ==================================================
+# Any message with a link that ISN'T on the music list is deleted
+# automatically. The dev and the backup admin account are exempt.
+# To allow another site (for example YouTube), add its domain to
+# ALLOWED_LINK_DOMAINS near the top of this file.
+
+_SCHEME_OR_WWW = r"(?:https?://|www\.)[^\s<>\"']+"
+_COMMON_TLDS = (
+    r"(?:com|net|org|io|gg|tv|ly|app|xyz|info|biz|link|site|online|shop|store|"
+    r"live|fm|gl|sc|fi|page|dev|ai|club|top|vip|ws|click|cloud|tech|pro|fun|zip|ru|cc)"
+)
+# Short country-style endings only count when a path follows (site.me/abc),
+# so ordinary typos like "ok.it" aren't treated as links.
+_PATH_ONLY_TLDS = (
+    r"(?:co|me|to|be|us|ca|uk|de|it|in|no|nl|fr|es|jp|cn|au|br|mx|pl|se|ch|eu)"
+)
+_BARE_START = r"(?<![@\w.\-/])"
+
+URL_PATTERN = re.compile(
+    _SCHEME_OR_WWW
+    + r"|" + _BARE_START + r"(?:[a-z0-9\-]+\.)+" + _COMMON_TLDS + r"\b(?:/[^\s<>\"']*)?"
+    + r"|" + _BARE_START + r"(?:[a-z0-9\-]+\.)+" + _PATH_ONLY_TLDS + r"/[^\s<>\"']+",
+    re.IGNORECASE
+)
+
+
+def extract_link_hosts(text):
+    """Return the host name of every link found in the text."""
+    hosts = []
+
+    for match in URL_PATTERN.finditer(text or ""):
+        raw = match.group(0).rstrip(".,!?;:)]}'\"")
+        candidate = raw if "://" in raw else "http://" + raw
+
+        try:
+            host = urlparse(candidate).hostname
+        except ValueError:
+            host = None
+
+        if host:
+            hosts.append(host.lower().strip("."))
+
+    return hosts
+
+
+def is_music_host(host):
+    for domain in ALLOWED_LINK_DOMAINS:
+        if host == domain or host.endswith("." + domain):
+            return True
+
+    return False
+
+
+def has_disallowed_link(text):
+    """True if the message has at least one link that isn't a music link."""
+    for host in extract_link_hosts(text):
+        if not is_music_host(host):
+            return True
+
+    return False
+
+
+def announce_link_removed(sender_name):
+    global last_link_notice
+
+    if not LINK_NOTICE_ENABLED:
+        return
+
+    now = time.time()
+
+    with state_lock:
+        if now - last_link_notice < LINK_NOTICE_COOLDOWN:
+            return
+
+        last_link_notice = now
+
+    send_groupme(
+        f"{first_name(sender_name)}, only music links are allowed here 🎵 "
+        "(spotify, soundcloud, apple music, etc.) your message was removed."
+    )
+
+
+# ==================================================
 # DUPLICATE MESSAGE PROTECTION
 # ==================================================
 
@@ -3180,13 +3283,36 @@ def handle_webhook():
         delete_verified_message(group_id, message_id, sender_id, "silenced member")
         return "", 200
 
-    # During a chat lockdown, everyone except the admin accounts is read-only.
-    # (If the admin accounts can't be confirmed, nothing is deleted.)
-    if group_in_lockdown(group_id):
+    # Links that aren't music links are removed automatically. The dev and the
+    # backup admin are exempt. GroupMe must confirm the message really says
+    # this, so a fake request can't be used to delete someone's real message.
+    if LINK_FILTER_ENABLED and has_disallowed_link(message):
         admins = get_protected_user_ids()
 
         if admins and sender_id not in admins:
-            delete_verified_message(group_id, message_id, sender_id, "lockdown")
+            if delete_verified_message(group_id, message_id, sender_id, "non-music link", message):
+                print(f"Removed a non-music link from {sender_name}.")
+                announce_link_removed(sender_name)
+
+            return "", 200
+
+    # LOCKDOWN: while it's on, Hax listens to the dev and nobody else.
+    # If the dev can't be confirmed, Hax ignores everyone (fail closed), and
+    # GroupMe has to confirm each message really came from the dev.
+    verified_for_dev = None
+
+    if is_locked_down():
+        dev_id = get_dev_user_id()
+
+        if not dev_id or sender_id != dev_id:
+            print(f"Lockdown: ignoring {sender_name}.")
+            return "", 200
+
+        verified_for_dev = fetch_verified_message(group_id, message_id, sender_id, message)
+
+        if not verified_for_dev:
+            print("SECURITY: lockdown is on and a message claiming to be the dev "
+                  "couldn't be verified. Ignored.")
             return "", 200
 
     with state_lock:
@@ -3202,12 +3328,7 @@ def handle_webhook():
     # ----------------------------------------------
     # Dev-only moderation commands (the lockdown sequence)
     # ----------------------------------------------
-    if handle_moderation_command(data, message, sender_id, sender_name, group_id):
-        return "", 200
-
-    # While the chat is locked down, Hax stays quiet.
-    if group_in_lockdown(group_id):
-        print("Lockdown active, Hax staying quiet.")
+    if handle_moderation_command(data, message, sender_id, sender_name, group_id, verified_for_dev):
         return "", 200
 
     # ----------------------------------------------
@@ -3334,7 +3455,9 @@ def handle_webhook():
 print("Lockdown: "
       + ("dev token set" if GROUPME_ADMIN_TOKEN else "NO dev token (moderation disabled)")
       + ", backup token " + ("set" if GROUPME_ADMIN_TOKEN2 else "not set")
-      + ", webhook secret " + ("ON" if WEBHOOK_SECRET else "off") + ".")
+      + ", webhook secret " + ("ON" if WEBHOOK_SECRET else "off")
+      + ", lockdown " + ("ON" if lockdown_active else "off")
+      + ", link filter " + ("ON" if LINK_FILTER_ENABLED else "off") + ".")
 
 if __name__ == "__main__":
     app.run(
