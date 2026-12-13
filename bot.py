@@ -2819,16 +2819,14 @@ def get_dev_user_id():
 
 
 def get_protected_user_ids():
-    """Accounts that can never be silenced: the dev and the backup admin."""
-    protected = set()
+    """Only the primary bot owner is protected from silence/kick.
 
-    for token in GROUPME_ADMIN_TOKENS:
-        user_id = get_account_id(token)
-
-        if user_id:
-            protected.add(user_id)
-
-    return protected
+    GROUPME_ADMIN_TOKEN2 is an auxiliary API credential; its account is not
+    automatically immune from moderation. The primary owner (token 1) remains
+    protected, while the owner can silence or kick the secondary dev account.
+    """
+    owner_id = get_dev_user_id()
+    return {str(owner_id)} if owner_id else set()
 
 
 def fetch_verified_message(group_id, message_id, sender_id, text=None):
