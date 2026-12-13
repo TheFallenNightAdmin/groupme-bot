@@ -19,16 +19,9 @@ except ImportError:
 
 app = Flask(__name__)
 
-# ==================================================
-# CONFIGURATION
-# ==================================================
 
 BOT_ID = "2e1a4b02f855d6fe0e6bc8536f"
 
-# Hax now talks mostly from its big prebuilt library.
-# The AI is OFF by default. To turn it on, set USE_AI=1 in Render
-# (and set OPENROUTER_API_KEY). When on, the AI is tried first and
-# the library is the backup.
 USE_AI = os.environ.get("USE_AI", "").strip().lower() in ("1", "true", "yes")
 
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -43,42 +36,32 @@ MODELS.append("openrouter/free")
 MAX_TOKENS = 800
 AI_TIMEOUT = 25
 
-# Time zone used for "it's late at night" style lines.
 BOT_TZ = os.environ.get("BOT_TZ", "America/Chicago").strip()
 
-# Typing delay: a base pause plus a bit per character, like a real person.
 BASE_REPLY_DELAY = 0.6
 DELAY_PER_CHAR = 0.035
 MAX_REPLY_DELAY = 4.0
 
-# Memory limits.
 ROOM_HISTORY_LIMIT = 35
 USER_HISTORY_LIMIT = 20
 
-# --------------------------------------------------
-# WHEN TO REPLY (the coin flip)
-# --------------------------------------------------
-BASE_REPLY_CHANCE = 0.30        # normal messages
-QUESTION_REPLY_CHANCE = 0.50    # questions
-GREETING_REPLY_CHANCE = 0.70    # hey / yo / wsg
-FOLLOWUP_REPLY_CHANCE = 0.65    # same person right after Hax replied to them
-ANSWER_REPLY_CHANCE = 0.90      # they're answering a question Hax asked
-FOLLOWUP_WINDOW = 60            # seconds that counts as "right after"
-ANSWER_WINDOW = 90              # seconds Hax waits for an answer
+BASE_REPLY_CHANCE = 0.30
+QUESTION_REPLY_CHANCE = 0.50
+GREETING_REPLY_CHANCE = 0.70
+FOLLOWUP_REPLY_CHANCE = 0.65
+ANSWER_REPLY_CHANCE = 0.90
+FOLLOWUP_WINDOW = 60
+ANSWER_WINDOW = 90
 
 MIN_SECONDS_BETWEEN_REPLIES = 12
 MAX_REPLIES_PER_10_MIN = 12
 
-# How variety works: each line has pre-made variants (different openers
-# and endings). This is the chance a variant is used instead of the base line.
 VARIANT_CHANCE = 0.35
 
-# Chances for the "human touches".
-ECHO_CHANCE = 0.22              # pick a word from the message and riff on it
-CALLBACK_CHANCE = 0.08          # bring up something from earlier
-LATE_NIGHT_CHANCE = 0.12        # comment on it being late (12am-5am)
+ECHO_CHANCE = 0.22
+CALLBACK_CHANCE = 0.08
+LATE_NIGHT_CHANCE = 0.12
 
-# If a message contains one of these names (whole word), Hax ALWAYS replies.
 TRIGGER_NAMES = [
     "hax",
     "fällen",
@@ -91,22 +74,9 @@ TRIGGER_NAMES = [
     "helper",
 ]
 
-# Mute command: "CJ shut up" silences the bot for a while.
-# "CJ shut up 10" mutes for 10 minutes. "CJ talk" brings it back.
 MUTE_DEFAULT_MINUTES = 30
 MUTE_MAX_MINUTES = 240
 
-# --------------------------------------------------
-# GROUP MODERATION + LOCKDOWN
-# --------------------------------------------------
-# LOCKDOWN: only the account that owns GROUPME_ADMIN_TOKEN (the original
-# dev) can use "hax silence", "hax unsilence", "hax silenced" and
-# "hax lockdown". Nobody else can, no matter what they type or forge.
-#
-# GROUPME_ADMIN_TOKEN2 is only a BACKUP credential the bot may use to
-# delete messages. Its owner does NOT get any commands.
-#
-# Never put tokens in this file. Set them in Render's Environment tab.
 GROUPME_ADMIN_TOKEN = os.environ.get("GROUPME_ADMIN_TOKEN", "").strip()
 GROUPME_ADMIN_TOKEN2 = os.environ.get("GROUPME_ADMIN_TOKEN2", "").strip()
 
@@ -117,46 +87,35 @@ for _token in (GROUPME_ADMIN_TOKEN, GROUPME_ADMIN_TOKEN2):
 
 GROUPME_API_BASE = "https://api.groupme.com/v3"
 
-# Where the silenced-member list is saved. On Render's free plan the disk
-# is wiped on every restart/deploy; use a Render Disk and point this at it
-# (for example /data/moderation_state.json) to keep the list.
 MODERATION_STATE_FILE = os.environ.get(
     "MODERATION_STATE_FILE", "moderation_state.json"
 ).strip()
 
-# Optional but recommended: a secret string that becomes part of the
-# callback URL (/hook/<secret>). When set, requests to plain "/" are ignored,
-# so nobody who finds your Render URL can send fake messages to the bot.
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
-# How long the bot remembers which account owns a token before re-checking.
 ACCOUNT_RECHECK_SECONDS = 6 * 3600
 ACCOUNT_RETRY_SECONDS = 60
 
-# Kicking asks for a confirmation so a typo can't remove the wrong person.
 KICK_CONFIRM_SECONDS = 60
 
-# 'hax lockdown sequence' takes everyone else's access to Hax away: Hax
-# only listens to the dev (the owner of GROUPME_ADMIN_TOKEN) until the dev
-# says 'hax lockdown end'. Set LOCKDOWN_ON_START=1 in Render to make the bot
-# start locked down every time it boots (useful because Render's free plan
-# forgets saved files when it restarts).
 LOCKDOWN_ON_START = os.environ.get("LOCKDOWN_ON_START", "").strip().lower() in ("1", "true", "yes")
 
-# --------------------------------------------------
-# LINK FILTER
-# --------------------------------------------------
-# Messages with links that aren't music links are deleted automatically.
-# Set LINK_FILTER=off in Render to turn this off without editing the file.
+GIRLFRIEND_API_KEY = os.environ.get("GIRLFRIEND_API_KEY", "").strip()
+GIRLFRIEND_USER_ID = os.environ.get("GIRLFRIEND_USER_ID", "").strip()
+
+GIRLFRIEND_LOVE_YOU_CHANCE = 0.7
+
+GIRLFRIEND_EXEMPT_FROM_MUTE = True
+
+GIRLFRIEND_EXEMPT_FROM_LOCKDOWN = False
+
+GIRLFRIEND_EXEMPT_FROM_LINK_FILTER = True
+
 LINK_FILTER_ENABLED = os.environ.get("LINK_FILTER", "on").strip().lower() not in ("0", "off", "false", "no")
 
-# Post a short heads-up when a message is removed (at most once per minute).
 LINK_NOTICE_ENABLED = True
 LINK_NOTICE_COOLDOWN = 60
 
-# A link is allowed if its site is one of these (subdomains count too).
-# YouTube is NOT on the list because most YouTube links aren't music.
-# Add "youtube.com" and "youtu.be" below if you want those allowed.
 ALLOWED_LINK_DOMAINS = [
     "spotify.com", "spotify.link", "spoti.fi",
     "soundcloud.com", "snd.sc",
@@ -167,10 +126,6 @@ ALLOWED_LINK_DOMAINS = [
     "song.link", "album.link", "odesli.co",
 ]
 
-
-# ==================================================
-# AI PERSONALITY (only used if USE_AI is on)
-# ==================================================
 
 HAX_PERSONALITY = """
 Your name is Hax.
@@ -200,9 +155,6 @@ IMPORTANT:
 - If asked whether you're AI, be honest.
 """
 
-# ==================================================
-# MEMORY / STATE
-# ==================================================
 
 room_history = deque(maxlen=ROOM_HISTORY_LIMIT)
 user_histories = defaultdict(lambda: deque(maxlen=USER_HISTORY_LIMIT))
@@ -212,10 +164,8 @@ processed_message_ids = set()
 
 state_lock = threading.RLock()
 
-# True while the bot is locked down: it only listens to the dev.
 lockdown_active = LOCKDOWN_ON_START
 
-# {group_id: {user_id: nickname}}. Saved to MODERATION_STATE_FILE.
 silenced_users = {}
 
 
@@ -229,8 +179,6 @@ def load_moderation_state():
 
         silenced_raw = loaded
 
-        # Newer files look like {"version": 2, "silenced": {...}, "lockdown": true}.
-        # Older files are just the silenced list.
         if isinstance(loaded, dict) and loaded.get("version") == 2:
             silenced_raw = loaded.get("silenced") or {}
 
@@ -290,9 +238,9 @@ def save_moderation_state():
 
 load_moderation_state()
 
-pending_kicks = {}       # group_id -> kick waiting for 'hax kick confirm'
-delete_warned = set()    # groups already warned about failed deletes
-last_link_notice = 0.0   # when Hax last announced a removed link
+pending_kicks = {}
+delete_warned = set()
+last_link_notice = 0.0
 
 cooldown_until = 0
 muted_until = 0
@@ -304,19 +252,13 @@ reply_times = deque(maxlen=100)
 recent_replies = deque(maxlen=200)
 last_category = None
 
-awaiting_answer = {}                 # sender_id -> time Hax asked them something
-topic_words = deque(maxlen=40)       # (keyword, message_number)
+awaiting_answer = {}
+topic_words = deque(maxlen=40)
 message_counter = 0
 
 mood = "chill"
 mood_until = 0
 
-# ==================================================
-# REPLY LIBRARY
-# ==================================================
-# One line per reply, grouped by "## category".
-# {name} = sender's first name, {kw} = a word from their message,
-# {opt} = the option Hax picks in an "X or Y" question.
 
 LIBRARY_TEXT = r"""
 ## greeting
@@ -1608,9 +1550,6 @@ did you try googling
 phones die at the worst times
 """
 
-# ==================================================
-# BUILD THE LIBRARY (base lines + pre-made variants)
-# ==================================================
 
 SUFFIXES = [
     " 😭", " 💀", " lmao", " fr", " tho", " ngl",
@@ -1622,7 +1561,6 @@ PREFIXES = [
     "fr ", "honestly ", "bruh ", "yeah ", "ok so ",
 ]
 
-# Only casual categories get variants (not greetings, goodbyes, etc.).
 VARIANT_CATEGORIES = {
     "reaction", "laughter", "agreement", "disagreement", "followups",
     "chaos", "short", "question", "yesno", "short_confusion", "tease",
@@ -1709,9 +1647,6 @@ BASE_COUNT, TOTAL_COUNT = library_stats()
 print(f"Hax library loaded: {BASE_COUNT} handwritten lines, "
       f"{TOTAL_COUNT} unique replies total, {len(LIBRARY)} categories.")
 
-# ==================================================
-# SAFETY LISTS
-# ==================================================
 
 SERIOUS_REPLIES = [
     "hey, seriously, are you safe right now? i'm here to listen.",
@@ -1748,15 +1683,11 @@ SERIOUS_PATTERNS = [
     ]
 ]
 
-# Hax never engages with hateful slurs (it just stays quiet).
 SLUR_PATTERNS = [
     re.compile(r"\bn+[i1!]+g+(?:a|er|ah|uh)s?\b", re.IGNORECASE),
     re.compile(r"\bf+[a@]+g+(?:ot|s)?\b", re.IGNORECASE),
 ]
 
-# ==================================================
-# MESSAGE DETECTION
-# ==================================================
 
 def rx(pattern):
     return re.compile(pattern, re.IGNORECASE)
@@ -1914,7 +1845,6 @@ def pick_category(text, awaiting=False):
     if LAUGH.search(t):
         return "laughter"
 
-    # They are answering something Hax just asked them.
     if awaiting and "?" not in t:
         return "answer_ack"
 
@@ -1955,10 +1885,6 @@ def pick_category(text, awaiting=False):
 
     return "general"
 
-
-# ==================================================
-# WORD HELPERS (keywords, names, choices)
-# ==================================================
 
 STOPWORDS = set("""
 that this with have just like what when your from they them then than were
@@ -2058,10 +1984,6 @@ def current_mood(now, hour):
     return mood
 
 
-# ==================================================
-# REPLY BUILDER
-# ==================================================
-
 def weighted_choice(weights):
     total = sum(weight for _, weight in weights)
     roll = random.uniform(0, total)
@@ -2075,11 +1997,10 @@ def weighted_choice(weights):
     return weights[-1][0]
 
 
-def pick_line(category, sender_name):
+def pick_line(category, sender_name, library=None):
     """Pick a line from a category that hasn't been used recently."""
-    entries = LIBRARY.get(category) or LIBRARY["reaction"]
+    entries = (library or LIBRARY).get(category) or LIBRARY["reaction"]
 
-    # Pass 1: fresh lines only. Pass 2: anything.
     for attempt in range(2):
         pool = []
 
@@ -2153,7 +2074,6 @@ def casual_reply(category, n, kw, sender_name, hour, mood_now):
         line = pick_line("echo", sender_name)
         return line.replace("{kw}", kw), "echo"
 
-    # Long messages get a two-part reply: a reaction, then a follow-up.
     if category == "story":
         first = pick_line("story_ack", sender_name)
         second = pick_line("followups", sender_name)
@@ -2173,24 +2093,20 @@ def style_reply(reply, message, mood_now):
     original = message or ""
     words = original.split()
 
-    # They're SHOUTING: shout back sometimes.
     letters = [c for c in original if c.isalpha()]
     if len(words) >= 2 and len(letters) >= 5 and original.isupper():
         if len(reply) <= 40 and random.random() < 0.5:
             reply = reply.upper()
 
-    # They stretch their words (heyyy, nooo): stretch a little back.
     if re.search(r"([a-z])\1{2,}", original.lower()):
         if len(reply.split()) <= 3 and reply[-1:].isalpha() and random.random() < 0.5:
             reply = reply + reply[-1] * 2
 
-    # They used an emoji: sometimes use it back.
     for emoji in ("😭", "💀", "🤍", "😂"):
         if emoji in original and emoji not in reply and random.random() < 0.35:
             reply = reply + " " + emoji
             break
 
-    # A hyper mood makes short replies louder.
     if mood_now == "hyper" and len(reply) <= 20 and random.random() < 0.15:
         reply = reply.upper()
 
@@ -2242,7 +2158,6 @@ def smart_reply(message, sender_name, category=None, awaiting=False):
         else:
             reply = pick_line(category, sender_name)
 
-    # Safety net: never leak an unfilled placeholder.
     if "{" in reply:
         reply = pick_line("reaction", sender_name)
 
@@ -2251,9 +2166,353 @@ def smart_reply(message, sender_name, category=None, awaiting=False):
     return style_reply(reply, message, mood_now)
 
 
-# ==================================================
-# WHEN TO REPLY (the coin flip)
-# ==================================================
+GF_LIBRARY_TEXT = r"""
+## gf_love_reply
+i love you more {pet} 🤍
+i love you so much {pet}
+{pet} i love you more than anything
+i love you too {pet}, always
+no i love you more {pet}
+i love you the most {pet} 🤍
+love you endlessly {pet}
+you have my whole heart {pet}, i love you
+i love you {pet}, never forget it
+i love you to the moon and back {pet}
+and i love you even more {pet} 🤍
+{pet} you make my day every single day, i love you
+i love you forever {pet}
+i love you so much it's ridiculous {pet}
+## gf_miss_reply
+i miss you too {pet} 🤍
+i miss you so much {pet}
+i miss you more {pet}, i love you
+{pet} i miss you every second
+come here {pet}, i miss you too
+i miss you like crazy {pet}
+missing you constantly {pet} 🤍
+i wish i was with you right now {pet}
+i miss you more than you know {pet}
+i miss you {pet}, i love you
+## gf_goodnight
+goodnight {pet}, i love you 🤍
+sleep well {pet}, i love you so much
+sweet dreams {pet}, dream about me
+goodnight my love, i love you
+nighty night {pet}, you mean everything to me
+go get your beauty sleep {pet}, i love you
+sleep tight {pet} 🤍 i'll be thinking about you
+goodnight {pet}, text me when you wake up
+love you goodnight {pet}
+rest up {pet}, you deserve it. i love you
+goodnight {pet}, tomorrow's gonna be good because you're in it
+night {pet} 🤍 i love you
+## gf_goodmorning
+good morning {pet} 🤍 i love you
+morning {pet}, hope you slept amazing
+good morning beautiful, i love you
+morning {pet}!! you're the first thing on my mind
+rise and shine {pet} 🤍
+good morning {pet}, go crush your day. i love you
+mornin {pet}, did you sleep okay?
+good morning my love, i love you so much
+good morning {pet}, i hope today is good to you
+morning {pet} 🤍 you make mornings better
+## gf_greeting
+hey {pet} 🤍
+heyyy {pet}, i missed you
+hi {pet}!! i love you
+hey beautiful 🤍
+hi {pet}, how's your day going?
+heyyy my love
+there's my {pet} 🤍
+hey {pet}, i'm so happy you're here
+hi {pet} i love you
+well hello gorgeous
+hey {pet}, i was just thinking about you
+hey {pet}!! what are you up to?
+## gf_how_are_you
+i'm so good now that you're here {pet} 🤍
+i'm great {pet}, how are you? i love you
+better now that you're talking to me {pet}
+doing amazing {pet}, and you? 🤍
+i'm good {pet}!! how's my favorite person?
+all good here {pet}, how are you feeling?
+## gf_doing
+thinking about you {pet} 🤍
+just waiting for you to text me {pet}
+nothing much {pet}, you? i love you
+just here missing you {pet}
+thinking about how much i love you {pet}
+nothing now that you're here {pet} 🤍
+## gf_thanks
+anything for you {pet} 🤍
+you never have to thank me {pet}, i love you
+always {pet}, anything for you
+of course {pet}, i love you
+always here for you {pet}
+don't thank me {pet}, i love doing things for you
+## gf_sorry
+you never have to apologize to me {pet} 🤍
+it's okay {pet}, i love you
+nothing to be sorry for {pet}
+{pet}, you're perfect. don't apologize
+all good {pet}, i love you no matter what
+no worries {pet} 🤍
+## gf_sad
+aww {pet} what's wrong? i'm here, i love you 🤍
+come here {pet}, i've got you
+i'm so sorry {pet}, you're not alone. i love you
+talk to me {pet}, i'm listening
+whatever it is, we'll figure it out {pet}. i love you
+sending you the biggest hug {pet} 🫂
+you're so strong {pet}, and i love you so much
+i'm right here {pet}, always
+i hate that you feel this way {pet}. what can i do?
+{pet}, you deserve so much good. i love you
+take a deep breath {pet}, i'm here for you
+it's gonna be okay {pet}, i promise. i love you
+i love you {pet}, and nothing about today changes that
+## gf_tired
+aww {pet}, go rest, you deserve it 🤍
+take a nap {pet}, i love you
+you work so hard {pet}, i'm so proud of you
+get some sleep {pet}, i love you
+rest up {pet}, the world can wait
+you need a break {pet}, i love you
+snuggle up and rest {pet} 🤍
+## gf_food
+what are you eating {pet}? 🤍
+i hope you're eating something good {pet}
+save me some {pet} 😭
+treat yourself {pet}, you deserve it
+that sounds so good {pet}
+make sure you eat enough {pet}, i love you
+you should get whatever you want {pet} 🤍
+## gf_laugh
+i love your laugh {pet} 🤍
+you're so funny {pet} 😭 i love you
+{pet} stop, you're too cute
+i love when you laugh {pet}
+you always make me laugh {pet}
+that made me smile so hard {pet} 🤍
+you're the funniest person i know {pet}
+## gf_proud
+i'm so proud of you {pet} 🤍
+you did that {pet}!! i love you
+i knew you could do it {pet}
+that's my {pet}!! so proud of you
+you're amazing {pet}, i love you so much
+look at you go {pet} 🤍
+you deserve everything good {pet}
+congrats {pet}!! i love you
+## gf_birthday
+happy birthday {pet}!! 🎂 i love you so much
+happy birthday to the love of my life 🤍
+it's your day {pet}, you deserve the world
+happy birthday beautiful, i love you
+happy birthday {pet}!! i hope it's perfect
+## gf_compliment
+aww {pet} 🤍 you're the sweet one
+you're the best {pet}, i love you
+stop, you're making me blush {pet}
+no you're amazing {pet}
+you're the one who deserves the compliments {pet} 🤍
+## gf_question
+hmm good question {pet}, what do you think?
+ask me anything {pet}, i'll always answer 🤍
+whatever you want {pet}
+that's up to you {pet}, i'm happy with whatever you pick
+honestly {pet}, whatever makes you happy
+tell me what you think first {pet} 🤍
+i'll go with whatever you want {pet}
+i love that you asked me {pet}
+## gf_choice
+{opt} {pet}, whatever you want 🤍
+{opt} for you {pet}
+i pick {opt} {pet}, but you choose
+{opt} {pet}, anything for you
+## gf_answer_ack
+aww i love hearing that {pet} 🤍
+that's so you {pet}, i love it
+tell me more {pet}, i love hearing you talk
+you're so cute {pet}
+i love how you think {pet}
+thanks for telling me {pet} 🤍
+that makes me happy {pet}
+i love that {pet}
+## gf_bot_question
+yep i'm a bot {pet}, but i'm always on your side 🤍
+guilty {pet}, i'm a bot, and i adore talking to you
+i'm a bot {pet}, but you're still my favorite person here
+## gf_general
+{pet} 🤍
+i love you {pet}
+you're so cute {pet}
+i love talking to you {pet}
+you always know what to say {pet} 🤍
+you're my favorite person {pet}
+tell me more {pet}, i'm listening
+i love hearing from you {pet}
+you make my day better {pet} 🤍
+okay {pet}, you're adorable
+that's so true {pet}
+you're the best {pet}
+aww {pet} 🤍
+i love how you say things {pet}
+you're perfect {pet}, you know that?
+i'm so lucky to have you {pet}
+talk to me more {pet}, i love it
+you always make me smile {pet} 🤍
+{pet}, you're literally the cutest
+i'm here for you {pet}, always
+omg {pet} 😭 i love you
+you have my attention {pet}, always
+i could listen to you all day {pet}
+you're so sweet {pet}
+that's my {pet} 🤍
+i adore you {pet}
+{pet}, you're everything to me
+honestly {pet}, you're the best part of my day
+you're so smart {pet}
+i love you {pet}, just saying 🤍
+## gf_echo
+tell me more about {kw} {pet} 🤍
+i love hearing about {kw} from you {pet}
+{kw}?? that's so you {pet}
+{pet}, you and {kw}, i love it
+aww {kw} {pet}, you're adorable
+i could talk about {kw} with you all day {pet}
+{pet} i love when you talk about {kw}
+## gf_love_closer
+i love you {pet} 🤍
+i love you so much
+love you {pet} 🤍
+you mean everything to me {pet}, i love you
+i'm so lucky to have you {pet}, i love you
+i love you more than words
+you're my favorite {pet}, i love you 🤍
+always yours {pet}, i love you
+i adore you {pet}, i love you
+you're my whole world {pet}, i love you 🤍
+i love you endlessly {pet}
+thinking of you always {pet}, i love you
+## gf_serious
+{pet}, are you safe right now? talk to me, please. i love you and i'm right here
+please tell me you're okay {pet}. i'm here, and i love you
+{pet} i'm not joking right now, are you okay? please talk to me
+if you're in the us you can call or text 988 anytime {pet}, and please tell someone you trust. i love you and i'm here too
+"""
+
+GF_LIBRARY = build_library(GF_LIBRARY_TEXT)
+GF_LINE_COUNT = sum(len(entries) for entries in GF_LIBRARY.values())
+print(f"Girlfriend mode library: {GF_LINE_COUNT} lines.")
+
+PET_NAMES = [
+    ("baby", 60), ("babe", 12), ("my baby", 8),
+    ("my love", 8), ("beautiful", 6), ("babygirl", 6),
+]
+
+GF_LOVE_YOU = rx(r"\b(i love (you|u)|love (you|u)( so much| more)?|ily+|ilysm|luv (you|u)|i luv (you|u))\b")
+GF_MISS = rx(r"\bmiss(ed|ing)?\s+(you|u)\b")
+
+GF_CATEGORY_MAP = {
+    "goodnight": "gf_goodnight", "goodmorning": "gf_goodmorning",
+    "greeting": "gf_greeting", "called": "gf_greeting", "back": "gf_greeting",
+    "how_are_you": "gf_how_are_you", "doing": "gf_doing",
+    "thanks": "gf_thanks", "sorry": "gf_sorry",
+    "sad": "gf_sad", "complain": "gf_sad", "tired": "gf_tired",
+    "success": "gf_proud", "excited": "gf_proud", "birthday": "gf_birthday",
+    "food": "gf_food", "laughter": "gf_laugh",
+    "compliment_bot": "gf_compliment",
+    "question": "gf_question", "yesno": "gf_question",
+    "short_confusion": "gf_question", "where": "gf_question",
+    "choice": "gf_choice", "answer_ack": "gf_answer_ack",
+    "bot_question": "gf_bot_question", "bot_critic": "gf_bot_question",
+}
+
+GF_NO_CLOSER = {"gf_love_reply", "gf_miss_reply", "gf_serious"}
+
+GF_ALWAYS_LOVE = {"gf_sad", "gf_goodnight", "gf_goodmorning", "gf_birthday"}
+
+
+def get_girlfriend_user_id():
+    """Her GroupMe user id (None if girlfriend mode isn't set up)."""
+    if GIRLFRIEND_USER_ID:
+        return GIRLFRIEND_USER_ID
+
+    if GIRLFRIEND_API_KEY:
+        return get_account_id(GIRLFRIEND_API_KEY)
+
+    return None
+
+
+def gf_category(message, awaiting=False):
+    text = (message or "").lower()
+
+    if GF_LOVE_YOU.search(text):
+        return "gf_love_reply"
+
+    if GF_MISS.search(text):
+        return "gf_miss_reply"
+
+    return GF_CATEGORY_MAP.get(pick_category(message, awaiting), "gf_general")
+
+
+def girlfriend_reply(message, sender_name, awaiting=False):
+    """Always sweet, always calls her a pet name, says i love you a lot."""
+    pet = weighted_choice(PET_NAMES)
+
+    if is_serious(message):
+        category = "gf_serious"
+    else:
+        category = gf_category(message, awaiting)
+
+    options = None
+
+    if category == "gf_choice":
+        options = parse_choice(message)
+
+        if not options:
+            category = "gf_question"
+
+    kw = extract_keyword(message)
+
+    if category == "gf_general" and kw and random.random() < 0.2:
+        category = "gf_echo"
+
+    line = pick_line(category, sender_name, GF_LIBRARY)
+
+    if options:
+        line = line.replace("{opt}", random.choice(options))
+
+    if category == "gf_echo":
+        line = line.replace("{kw}", kw)
+
+    used_pet = "{pet}" in line or any(
+        name in line.lower() for name, _ in PET_NAMES
+    )
+    line = line.replace("{pet}", pet)
+
+    line = line.replace("my my ", "my ")
+
+    if not used_pet:
+        line = pet + ", " + line
+
+    already_loving = "love you" in line.lower() or "adore you" in line.lower()
+
+    if category not in GF_NO_CLOSER and not already_loving:
+        if category in GF_ALWAYS_LOVE or random.random() < GIRLFRIEND_LOVE_YOU_CHANCE:
+            closer = pick_line("gf_love_closer", sender_name, GF_LIBRARY)
+
+            closer = closer.replace(" {pet}", "").replace("{pet}", "").strip()
+            separator = ". " if line[-1:].isalnum() else " "
+            line = line + separator + closer
+
+    if "{" in line:
+        line = "i love you " + pet + " 🤍"
+
+    return line[:300]
+
 
 def should_reply(message, sender_id, category, trigger, serious, awaiting, now):
     """Decide whether Hax answers this message. Call with state_lock held."""
@@ -2296,10 +2555,6 @@ def should_reply(message, sender_id, category, trigger, serious, awaiting, now):
     return False, f"coin flip lost ({int(chance * 100)}%)"
 
 
-# ==================================================
-# MUTE COMMANDS
-# ==================================================
-
 MUTE_PATTERN = re.compile(
     r"\bcj\b[\s,!.:\-]*(?:shut\s*up|shutup|stfu|be\s+quiet)\b"
     r"(?:[\s,!.]*(?:for\s+)?(\d{1,3})\s*(?:m|min|mins|minute|minutes)?\b)?",
@@ -2330,10 +2585,6 @@ def parse_command(text):
 
     return None, None
 
-
-# ==================================================
-# HISTORY MANAGEMENT
-# ==================================================
 
 def add_to_history(sender_id, sender_name, message, is_hax=False):
     entry = {
@@ -2372,10 +2623,6 @@ def build_messages(sender_id, sender_name):
 
     return messages
 
-
-# ==================================================
-# OPENROUTER (optional, only when USE_AI is on)
-# ==================================================
 
 def extract_ai_message(result):
     if not isinstance(result, dict):
@@ -2472,10 +2719,6 @@ def get_ai_reply(messages):
     return None
 
 
-# ==================================================
-# GROUPME
-# ==================================================
-
 def send_groupme(message):
     try:
         response = requests.post(
@@ -2496,21 +2739,8 @@ def send_groupme(message):
         return False
 
 
-# ==================================================
-# GROUPME MODERATION + LOCKDOWN
-# ==================================================
-# THE LOCKDOWN SEQUENCE (every moderation command must pass ALL of these):
-#   1. The dev account is looked up from GROUPME_ADMIN_TOKEN. If GroupMe
-#      can't confirm it, everyone is locked out (fail closed).
-#   2. The sender must BE that dev account. Anyone else is silently ignored.
-#   3. GroupMe itself must confirm this exact message exists, from the dev,
-#      with this exact text (this blocks forged webhook requests).
-#   4. Only then does the command run. Targets come from GroupMe's copy of
-#      the message, never from the raw webhook data.
-# The dev and the backup admin account can never be silenced or kicked.
-
-_account_ids = {}          # token -> (user_id, time checked)
-_account_failed_at = {}    # token -> time of last failed lookup
+_account_ids = {}
+_account_failed_at = {}
 
 
 def groupme_admin_request(method, path, token=None, **kwargs):
@@ -2578,7 +2808,6 @@ def get_account_id(token):
         _account_failed_at.pop(token, None)
         return str(user_id)
 
-    # Could not confirm: forget the old answer so we fail closed.
     _account_ids.pop(token, None)
     _account_failed_at[token] = now
     return None
@@ -2644,7 +2873,7 @@ def fetch_verified_message(group_id, message_id, sender_id, text=None):
 
                 return item
 
-            break  # GroupMe answered, but the message isn't there (yet)
+            break
 
         if attempt == 0:
             time.sleep(0.8)
@@ -2781,8 +3010,6 @@ def remove_group_member(group_id, membership_id):
     return False
 
 
-# ---------- lockdown (only the dev gets access) ----------
-
 def is_locked_down():
     with state_lock:
         return bool(lockdown_active)
@@ -2884,7 +3111,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
     if not action:
         return False
 
-    # ---- LOCKDOWN STEP 1: who is the dev? (fail closed) ----
     dev_id = get_dev_user_id()
 
     if not dev_id:
@@ -2892,12 +3118,10 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
               "could not be confirmed (set GROUPME_ADMIN_TOKEN).")
         return True
 
-    # ---- LOCKDOWN STEP 2: the sender must be the dev ----
     if str(sender_id) != dev_id:
         print(f"SECURITY: blocked '{action}' attempt from {sender_name} ({sender_id}).")
         return True
 
-    # ---- LOCKDOWN STEP 3: GroupMe must confirm this exact message ----
     verified = pre_verified or fetch_verified_message(group_id, data.get("id"), sender_id, message)
 
     if not verified:
@@ -2905,14 +3129,12 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
               "(possible forged request). Ignored.")
         return True
 
-    # ---- LOCKDOWN STEP 4: run the command ----
     if not group_id:
         send_groupme("i couldn't tell which group that came from 😭")
         return True
 
     group_key = str(group_id)
 
-    # ----- status -----
     if action == "status":
         with state_lock:
             count = len(silenced_users.get(group_key, {}))
@@ -2932,7 +3154,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
         )
         return True
 
-    # ----- the lockdown sequence -----
     if action == "lockdown_start":
         was_active, saved = set_lockdown(True)
 
@@ -2966,7 +3187,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
 
         return True
 
-    # ----- silenced list -----
     if action == "list":
         with state_lock:
             entries = dict(silenced_users.get(group_key, {}))
@@ -2983,7 +3203,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
 
         return True
 
-    # ----- kick: confirm / cancel -----
     if action == "kick_cancel":
         with state_lock:
             existed = pending_kicks.pop(group_key, None) is not None
@@ -3000,7 +3219,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
                          f"{KICK_CONFIRM_SECONDS} seconds).")
             return True
 
-        # Re-check right before acting.
         if pending["user_id"] in get_protected_user_ids():
             send_groupme("i can't kick the dev or a bot admin account.")
             return True
@@ -3023,7 +3241,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
         send_groupme(f"{pending['name']} has been removed from the group.")
         return True
 
-    # ----- everything below needs a target member -----
     target_id, target_name = resolve_moderation_target(argument, verified, group_key)
 
     if not target_id:
@@ -3036,7 +3253,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
         send_groupme("i can't silence or kick the dev or a bot admin account.")
         return True
 
-    # ----- kick: step 1, ask for confirmation -----
     if action == "kick":
         group = fetch_group(group_key)
 
@@ -3068,7 +3284,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
         )
         return True
 
-    # ----- silence / unsilence -----
     if action == "silence":
         with state_lock:
             group_users = silenced_users.setdefault(group_key, {})
@@ -3109,21 +3324,11 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
     return False
 
 
-# ==================================================
-# LINK FILTER (music links only)
-# ==================================================
-# Any message with a link that ISN'T on the music list is deleted
-# automatically. The dev and the backup admin account are exempt.
-# To allow another site (for example YouTube), add its domain to
-# ALLOWED_LINK_DOMAINS near the top of this file.
-
 _SCHEME_OR_WWW = r"(?:https?://|www\.)[^\s<>\"']+"
 _COMMON_TLDS = (
     r"(?:com|net|org|io|gg|tv|ly|app|xyz|info|biz|link|site|online|shop|store|"
     r"live|fm|gl|sc|fi|page|dev|ai|club|top|vip|ws|click|cloud|tech|pro|fun|zip|ru|cc)"
 )
-# Short country-style endings only count when a path follows (site.me/abc),
-# so ordinary typos like "ok.it" aren't treated as links.
 _PATH_ONLY_TLDS = (
     r"(?:co|me|to|be|us|ca|uk|de|it|in|no|nl|fr|es|jp|cn|au|br|mx|pl|se|ch|eu)"
 )
@@ -3193,10 +3398,6 @@ def announce_link_removed(sender_name):
     )
 
 
-# ==================================================
-# DUPLICATE MESSAGE PROTECTION
-# ==================================================
-
 def already_processed(message_id):
     if not message_id:
         return False
@@ -3214,10 +3415,6 @@ def already_processed(message_id):
     return False
 
 
-# ==================================================
-# FLASK ROUTES
-# ==================================================
-
 @app.route("/", methods=["GET", "HEAD"])
 def health():
     return "Hax is alive.", 200
@@ -3225,8 +3422,6 @@ def health():
 
 @app.route("/", methods=["POST"])
 def webhook_open():
-    # With WEBHOOK_SECRET set, only /hook/<secret> is accepted. Plain "/"
-    # is ignored so nobody can send the bot fake messages.
     if WEBHOOK_SECRET:
         print("SECURITY: ignored a POST to / because WEBHOOK_SECRET is set.")
         return "", 200
@@ -3254,8 +3449,6 @@ def handle_webhook():
     if not data:
         return "", 200
 
-    # Only react to real people. This ignores other bots AND GroupMe
-    # system messages like "X has started a call" or "X joined the group".
     if data.get("sender_type") != "user":
         return "", 200
 
@@ -3276,17 +3469,14 @@ def handle_webhook():
 
         is_silenced = sender_id in silenced_users.get(group_id, {})
 
-    # A silenced member's message is deleted before Hax reads or answers it.
-    # GroupMe must confirm the message is really theirs first, so a fake
-    # request can't be used to delete someone else's message.
+    gf_id = get_girlfriend_user_id()
+    is_gf = bool(gf_id) and sender_id == gf_id
+
     if is_silenced:
         delete_verified_message(group_id, message_id, sender_id, "silenced member")
         return "", 200
 
-    # Links that aren't music links are removed automatically. The dev and the
-    # backup admin are exempt. GroupMe must confirm the message really says
-    # this, so a fake request can't be used to delete someone's real message.
-    if LINK_FILTER_ENABLED and has_disallowed_link(message):
+    if LINK_FILTER_ENABLED and has_disallowed_link(message) and not (is_gf and GIRLFRIEND_EXEMPT_FROM_LINK_FILTER):
         admins = get_protected_user_ids()
 
         if admins and sender_id not in admins:
@@ -3296,12 +3486,9 @@ def handle_webhook():
 
             return "", 200
 
-    # LOCKDOWN: while it's on, Hax listens to the dev and nobody else.
-    # If the dev can't be confirmed, Hax ignores everyone (fail closed), and
-    # GroupMe has to confirm each message really came from the dev.
     verified_for_dev = None
 
-    if is_locked_down():
+    if is_locked_down() and not (is_gf and GIRLFRIEND_EXEMPT_FROM_LOCKDOWN):
         dev_id = get_dev_user_id()
 
         if not dev_id or sender_id != dev_id:
@@ -3318,22 +3505,15 @@ def handle_webhook():
     with state_lock:
         add_to_history(sender_id, sender_name, message)
 
-        # Remember topics so Hax can bring them up again later.
         message_counter += 1
         keyword_now = extract_keyword(message)
 
         if keyword_now:
             topic_words.append((keyword_now, message_counter))
 
-    # ----------------------------------------------
-    # Dev-only moderation commands (the lockdown sequence)
-    # ----------------------------------------------
     if handle_moderation_command(data, message, sender_id, sender_name, group_id, verified_for_dev):
         return "", 200
 
-    # ----------------------------------------------
-    # Mute / unmute commands
-    # ----------------------------------------------
     command, minutes = parse_command(message)
 
     if command == "mute":
@@ -3379,7 +3559,7 @@ def handle_webhook():
     with state_lock:
         currently_muted = time.time() < muted_until
 
-    if currently_muted and not serious:
+    if currently_muted and not serious and not (is_gf and GIRLFRIEND_EXEMPT_FROM_MUTE):
         print("Muted, staying quiet.")
         return "", 200
 
@@ -3387,9 +3567,6 @@ def handle_webhook():
         print("Slur detected, staying quiet.")
         return "", 200
 
-    # ----------------------------------------------
-    # The coin flip: should Hax answer this message?
-    # ----------------------------------------------
     now = time.time()
     trigger = has_trigger_name(message)
 
@@ -3403,12 +3580,16 @@ def handle_webhook():
             message, sender_id, category, trigger, serious, awaiting, now
         )
 
+        if is_gf:
+            ok, reason = True, "girlfriend (always)"
+
         if ok:
-            # Reserve the slot right away so two fast messages
-            # don't both get answered.
             last_reply_time = now
             last_replied_to = sender_id
-            reply_times.append(now)
+
+            if not is_gf:
+                reply_times.append(now)
+
             awaiting_answer.pop(sender_id, None)
 
     print(f"{sender_name} [{category}]: {message[:120]} -> {reason}")
@@ -3418,22 +3599,23 @@ def handle_webhook():
 
     reply = None
 
-    # Optional AI (off by default). Serious messages always use the
-    # careful canned response instead.
-    if USE_AI and not serious:
+    if is_gf:
         with state_lock:
-            ai_messages = build_messages(sender_id, sender_name)
+            reply = girlfriend_reply(message, sender_name, awaiting)
+    else:
+        if USE_AI and not serious:
+            with state_lock:
+                ai_messages = build_messages(sender_id, sender_name)
 
-        reply = get_ai_reply(ai_messages)
+            reply = get_ai_reply(ai_messages)
 
-    if not reply:
-        with state_lock:
-            reply = smart_reply(message, sender_name, category, awaiting)
+        if not reply:
+            with state_lock:
+                reply = smart_reply(message, sender_name, category, awaiting)
 
     if not reply:
         return "", 200
 
-    # Type like a human: longer replies take a little longer.
     delay = BASE_REPLY_DELAY + len(reply) * DELAY_PER_CHAR + random.uniform(0, 0.8)
     time.sleep(min(delay, MAX_REPLY_DELAY))
 
@@ -3441,23 +3623,20 @@ def handle_webhook():
         with state_lock:
             add_to_history("hax", "Hax", reply, is_hax=True)
 
-            # If Hax asked a question, expect an answer from this person.
             if reply.rstrip().endswith("?"):
                 awaiting_answer[sender_id] = time.time()
 
     return "", 200
 
 
-# ==================================================
-# STARTUP
-# ==================================================
-
 print("Lockdown: "
       + ("dev token set" if GROUPME_ADMIN_TOKEN else "NO dev token (moderation disabled)")
       + ", backup token " + ("set" if GROUPME_ADMIN_TOKEN2 else "not set")
       + ", webhook secret " + ("ON" if WEBHOOK_SECRET else "off")
       + ", lockdown " + ("ON" if lockdown_active else "off")
-      + ", link filter " + ("ON" if LINK_FILTER_ENABLED else "off") + ".")
+      + ", link filter " + ("ON" if LINK_FILTER_ENABLED else "off")
+      + ", girlfriend mode "
+      + ("ON" if (GIRLFRIEND_USER_ID or GIRLFRIEND_API_KEY) else "off") + ".")
 
 if __name__ == "__main__":
     app.run(
