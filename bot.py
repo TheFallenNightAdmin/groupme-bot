@@ -77,6 +77,16 @@ TRIGGER_NAMES = [
 MUTE_DEFAULT_MINUTES = 30
 MUTE_MAX_MINUTES = 240
 
+# "hax lockdown sequence <time>"  -> default 5 min, clamped to 5..240
+LOCKDOWN_DEFAULT_MINUTES = 5
+LOCKDOWN_MIN_MINUTES = 5
+LOCKDOWN_MAX_MINUTES = 240
+
+# During a lockdown only the main dev (GROUPME_ADMIN_TOKEN) is listened to and
+# everybody else (admins included) is silenced. Set this to True to let every
+# admin stay active during a lockdown too.
+LOCKDOWN_EXEMPT_ADMINS = False
+
 GROUPME_ADMIN_TOKEN = os.environ.get("GROUPME_ADMIN_TOKEN", "").strip()
 GROUPME_ADMIN_TOKEN2 = os.environ.get("GROUPME_ADMIN_TOKEN2", "").strip()
 
@@ -92,6 +102,10 @@ MODERATION_STATE_FILE = os.environ.get(
 ).strip()
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+
+# Optional: your group chat's ID. Normally Hax reads it from each incoming
+# message, so this is only a fallback if a message ever arrives without one.
+GROUPME_GROUP_ID = os.environ.get("GROUPME_GROUP_ID", "").strip()
 
 ACCOUNT_RECHECK_SECONDS = 6 * 3600
 ACCOUNT_RETRY_SECONDS = 60
@@ -164,14 +178,15 @@ processed_message_ids = set()
 
 state_lock = threading.RLock()
 
-lockdown_active = LOCKDOWN_ON_START
+lockdown_active = False
+lockdown_until = 0.0
 
 silenced_users = {}
 
 
 def load_moderation_state():
     """Load the silenced list and the lockdown flag from the state file."""
-    global silenced_users, lockdown_active
+    global silenced_users, lockdown_active, lockdown_until
 
     try:
         with open(MODERATION_STATE_FILE, "r", encoding="utf-8") as handle:
@@ -179,11 +194,18 @@ def load_moderation_state():
 
         silenced_raw = loaded
 
-        if isinstance(loaded, dict) and loaded.get("version") == 2:
+        if isinstance(loaded, dict) and loaded.get("version") in (2, 3):
             silenced_raw = loaded.get("silenced") or {}
 
-            if loaded.get("lockdown"):
+            try:
+                saved_until = float(loaded.get("lockdown_until") or 0)
+            except (TypeError, ValueError):
+                saved_until = 0.0
+
+            # lockdowns are timed now; only resume one that hasn't run out yet
+            if loaded.get("lockdown") and saved_until > time.time():
                 lockdown_active = True
+                lockdown_until = saved_until
 
         if isinstance(silenced_raw, dict):
             cleaned = {}
@@ -213,9 +235,10 @@ def save_moderation_state():
 
     try:
         payload = {
-            "version": 2,
+            "version": 3,
             "silenced": silenced_users,
             "lockdown": bool(lockdown_active),
+            "lockdown_until": float(lockdown_until),
         }
 
         with open(temp_path, "w", encoding="utf-8") as handle:
@@ -2818,15 +2841,93 @@ def get_dev_user_id():
     return get_account_id(GROUPME_ADMIN_TOKEN)
 
 
-def get_protected_user_ids():
-    """Only the primary bot owner is protected from silence/kick.
-
-    GROUPME_ADMIN_TOKEN2 is an auxiliary API credential; its account is not
-    automatically immune from moderation. The primary owner (token 1) remains
-    protected, while the owner can silence or kick the secondary dev account.
-    """
+def get_protected_user_ids(group_id=None):
+    """Accounts that can never be silenced or kicked through Hax: the main dev
+    plus every admin of the group (when a group is given)."""
+    protected = set()
     owner_id = get_dev_user_id()
-    return {str(owner_id)} if owner_id else set()
+
+    if owner_id:
+        protected.add(str(owner_id))
+
+    if group_id:
+        protected |= get_group_admin_ids(group_id)
+
+    return protected
+
+
+_group_admin_cache = {}
+GROUP_ADMIN_CACHE_SECONDS = 60
+
+
+def get_group_admin_map(group_id, force=False):
+    """{user_id: nickname} for everyone GroupMe lists as admin/owner (cached a minute)."""
+    group_key = str(group_id or "")
+
+    if not group_key:
+        return {}
+
+    now = time.time()
+
+    with state_lock:
+        cached = _group_admin_cache.get(group_key)
+
+    if cached and not force and now - cached[1] < GROUP_ADMIN_CACHE_SECONDS:
+        return dict(cached[0])
+
+    group = fetch_group(group_key)
+
+    if not group:
+        return dict(cached[0]) if cached else {}
+
+    admins = {}
+    creator = str(group.get("creator_user_id") or "")
+
+    for member in group.get("members") or []:
+        if not isinstance(member, dict):
+            continue
+
+        roles = member.get("roles") or []
+        user_id = str(member.get("user_id") or "")
+
+        if not user_id:
+            continue
+
+        if user_id == creator or (isinstance(roles, list) and ("admin" in roles or "owner" in roles)):
+            admins[user_id] = str(member.get("nickname") or member.get("name") or user_id)
+
+    if creator and creator not in admins:
+        admins[creator] = creator
+
+    with state_lock:
+        first_load = group_key not in _group_admin_cache
+        _group_admin_cache[group_key] = (admins, now)
+
+    if first_load or force:
+        print(f"Group {group_key}: found {len(admins)} admin(s) from the roster.")
+
+    return dict(admins)
+
+
+def get_group_admin_ids(group_id):
+    return set(get_group_admin_map(group_id).keys())
+
+
+def get_admin_user_ids(group_id=None):
+    """Everyone Hax obeys outside a lockdown: the owners of GROUPME_ADMIN_TOKEN
+    and GROUPME_ADMIN_TOKEN2, plus every admin/owner of the group."""
+    ids = set()
+
+    for token in GROUPME_ADMIN_TOKENS:
+        user_id = get_account_id(token)
+
+        if user_id:
+            ids.add(str(user_id))
+
+    if group_id:
+        ids |= get_group_admin_ids(group_id)
+
+    return ids
 
 
 def fetch_verified_message(group_id, message_id, sender_id, text=None):
@@ -2924,13 +3025,21 @@ def extract_mentioned_user_ids(message_record):
 
 
 def fetch_group(group_id):
-    result = groupme_admin_request("GET", f"/groups/{group_id}")
+    """Load a group (with its member list). Tries each admin token in turn."""
+    for token in (GROUPME_ADMIN_TOKENS or [None]):
+        result = groupme_admin_request("GET", f"/groups/{group_id}", token=token)
 
-    if not isinstance(result, dict):
-        return None
+        if not isinstance(result, dict):
+            continue
 
-    group = result.get("response") if isinstance(result.get("response"), dict) else result
-    return group if isinstance(group, dict) else None
+        group = result.get("response") if isinstance(result.get("response"), dict) else result
+
+        if isinstance(group, dict) and group.get("members") is not None:
+            return group
+
+    print(f"Could not load the roster for group {group_id} with any admin token "
+          "(is the token's account a member of that group?).")
+    return None
 
 
 def resolve_moderation_target(target_text, verified_message, group_id):
@@ -3008,18 +3117,86 @@ def remove_group_member(group_id, membership_id):
     return False
 
 
+def format_minutes(minutes):
+    minutes = int(round(minutes))
+    hours, mins = divmod(minutes, 60)
+    parts = []
+
+    if hours:
+        parts.append(f"{hours} hour" + ("s" if hours != 1 else ""))
+
+    if mins:
+        parts.append(f"{mins} minute" + ("s" if mins != 1 else ""))
+
+    return " ".join(parts) or "under a minute"
+
+
+def expire_lockdown_if_due():
+    """End the lockdown if its time is up. Returns True if it just ended."""
+    global lockdown_active, lockdown_until
+
+    with state_lock:
+        if not lockdown_active or time.time() < lockdown_until:
+            return False
+
+        lockdown_active = False
+        lockdown_until = 0.0
+        saved = save_moderation_state()
+
+    if not saved:
+        print("WARNING: couldn't save the end of the lockdown.")
+
+    print("Lockdown timer ran out; access restored.")
+    send_groupme("🔓 lockdown is over. everyone can talk again and hax is listening to every admin again.")
+    return True
+
+
+def schedule_lockdown_timer(until):
+    """Wake up when the lockdown should end (messages also check it lazily)."""
+    delay = max(0.0, until - time.time()) + 0.5
+    timer = threading.Timer(delay, expire_lockdown_if_due)
+    timer.daemon = True
+    timer.start()
+
+
 def is_locked_down():
+    expire_lockdown_if_due()
+
     with state_lock:
         return bool(lockdown_active)
 
 
-def set_lockdown(active):
-    """Turn the lockdown on or off and save it. Returns (was_active, saved)."""
-    global lockdown_active
+def lockdown_seconds_left():
+    with state_lock:
+        if not lockdown_active:
+            return 0
+
+        return max(0, int(lockdown_until - time.time()))
+
+
+def start_lockdown(minutes):
+    """Start (or restart) a timed lockdown. Returns (was_active, saved)."""
+    global lockdown_active, lockdown_until
 
     with state_lock:
-        was_active = bool(lockdown_active)
-        lockdown_active = bool(active)
+        was_active = bool(lockdown_active) and time.time() < lockdown_until
+        lockdown_active = True
+        lockdown_until = time.time() + minutes * 60
+        until = lockdown_until
+        saved = save_moderation_state()
+
+    schedule_lockdown_timer(until)
+    return was_active, saved
+
+
+def end_lockdown():
+    """End the lockdown early. Returns (was_active, saved)."""
+    global lockdown_active, lockdown_until
+
+    with state_lock:
+        was_active = bool(lockdown_active) and time.time() < lockdown_until
+        lockdown_active = False
+        lockdown_until = 0.0
         saved = save_moderation_state()
 
     return was_active, saved
@@ -3050,6 +3227,13 @@ def delete_verified_message(group_id, message_id, sender_id, reason, text=None):
     return False
 
 
+LOCKDOWN_START_PATTERN = re.compile(
+    r"^hax\s+lockdown\s+sequence"
+    r"(?:\s+(?:for\s+)?(\d+(?:\.\d+)?)\s*(m|min|mins|minutes?|h|hr|hrs|hours?)?)?\s*$",
+    re.IGNORECASE
+)
+
+
 def parse_moderation_command(message):
     """Returns (action, argument) for dev-only commands, or (None, None).
 
@@ -3058,16 +3242,35 @@ def parse_moderation_command(message):
     kick | remove <member>            remove a member (asks for confirmation)
     kick confirm / kick cancel        finish or back out of a pending kick
     lockdown                          show status
-    lockdown sequence                 Hax only listens to the dev until given back
-    lockdown end | unlock             give everyone's access back
+    admins                            show which admins Hax is listening to
+    (all commands work for every admin of the group, except the lockdown
+     ones, which are main-dev only)
+    lockdown sequence [time]          silence everyone but the main dev for
+                                      5-240 minutes (default 5), e.g.
+                                      "hax lockdown sequence 90" or "... 2 hours"
+    lockdown end | unlock             lift the lockdown early
     """
     text = (message or "").strip()
 
     if re.fullmatch(r"hax\s+(?:show\s+)?silenced", text, re.IGNORECASE):
         return "list", None
 
-    if re.fullmatch(r"hax\s+lockdown\s+sequence", text, re.IGNORECASE):
-        return "lockdown_start", None
+    if re.fullmatch(r"hax\s+admins", text, re.IGNORECASE):
+        return "admins", None
+
+    match = LOCKDOWN_START_PATTERN.match(text)
+
+    if match:
+        if not match.group(1):
+            return "lockdown_start", None
+
+        value = float(match.group(1))
+        unit = (match.group(2) or "m").lower()
+
+        if unit.startswith("h"):
+            value *= 60
+
+        return "lockdown_start", value
 
     if re.fullmatch(r"hax\s+(?:lockdown\s+(?:end|lift|off|stop|over)|unlock)", text, re.IGNORECASE):
         return "lockdown_end", None
@@ -3109,15 +3312,20 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
     if not action:
         return False
 
-    dev_id = get_dev_user_id()
+    owner_id = get_dev_user_id()
+    admin_ids = get_admin_user_ids(group_id)
 
-    if not dev_id:
-        print("SECURITY: moderation command ignored because the dev account "
-              "could not be confirmed (set GROUPME_ADMIN_TOKEN).")
+    if not admin_ids:
+        print("SECURITY: moderation command ignored because no admin account "
+              "could be confirmed (set GROUPME_ADMIN_TOKEN).")
         return True
 
-    if str(sender_id) != dev_id:
+    if str(sender_id) not in admin_ids:
         print(f"SECURITY: blocked '{action}' attempt from {sender_name} ({sender_id}).")
+        return True
+
+    if action in ("lockdown_start", "lockdown_end") and (not owner_id or str(sender_id) != owner_id):
+        send_groupme("only the main dev can start or end a lockdown.")
         return True
 
     verified = pre_verified or fetch_verified_message(group_id, data.get("id"), sender_id, message)
@@ -3137,51 +3345,84 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
         with state_lock:
             count = len(silenced_users.get(group_key, {}))
 
-        print("Lockdown status requested: dev confirmed, "
+        print("Lockdown status requested: admin confirmed, "
               f"backup token {'set' if GROUPME_ADMIN_TOKEN2 else 'not set'}, "
               f"webhook secret {'on' if WEBHOOK_SECRET else 'off'}.")
 
         if is_locked_down():
-            access = "LOCKED DOWN (hax only listens to the dev)"
+            left = format_minutes((lockdown_seconds_left() + 59) // 60)
+            access = f"LOCKED DOWN ({left} left, everyone but the dev is silenced)"
         else:
-            access = "open (hax listens to everyone)"
+            access = "open (hax listens to every group admin)"
 
         send_groupme(
-            "dev-only controls are locked. "
+            "admin-only controls are locked. "
             f"silenced here: {count}. access: {access}."
         )
         return True
 
     if action == "lockdown_start":
-        was_active, saved = set_lockdown(True)
+        if argument is None:
+            minutes = LOCKDOWN_DEFAULT_MINUTES
+            note = ""
+        else:
+            minutes = max(LOCKDOWN_MIN_MINUTES, min(int(round(argument)), LOCKDOWN_MAX_MINUTES))
+            note = ""
+
+            if minutes != int(round(argument)):
+                note = (f" (limits are {LOCKDOWN_MIN_MINUTES}-{LOCKDOWN_MAX_MINUTES} "
+                        "minutes, so i adjusted it)")
+
+        was_active, saved = start_lockdown(minutes)
 
         if not saved:
-            print("WARNING: couldn't save the lockdown flag; a restart would undo it.")
+            print("WARNING: couldn't save the lockdown; a restart would undo it.")
+
+        who = "everyone except the admins" if LOCKDOWN_EXEMPT_ADMINS else "everyone except the dev"
+        duration = format_minutes(minutes)
 
         if was_active:
-            send_groupme("lockdown is already on. hax is only listening to the dev.")
+            print(f"Dev restarted the lockdown for {minutes} min (group {group_key}).")
+            send_groupme(f"🔒 lockdown timer reset. {who} stays silenced for {duration}{note}.")
         else:
-            print(f"Dev started the lockdown (from group {group_key}).")
+            print(f"Dev started a {minutes} min lockdown (group {group_key}).")
             send_groupme(
-                "🔒 lockdown sequence initiated\n"
-                "- hax is now only listening to the dev\n"
-                "- everyone else's access is revoked until the dev gives it back\n"
-                "- the dev restores it with 'hax lockdown end'"
+                f"🔒 lockdown sequence initiated for {duration}{note}\n"
+                f"- {who} is silenced (their messages get deleted)\n"
+                "- it lifts on its own when the time is up\n"
+                "- the dev can end it early with 'hax lockdown end'"
             )
 
         return True
 
     if action == "lockdown_end":
-        was_active, saved = set_lockdown(False)
+        was_active, saved = end_lockdown()
 
         if not saved:
             print("WARNING: couldn't save the lockdown flag.")
 
         if was_active:
-            print(f"Dev ended the lockdown (from group {group_key}).")
-            send_groupme("🔓 access restored. hax is listening to everyone again.")
+            print(f"Dev ended the lockdown (group {group_key}).")
+            send_groupme("🔓 lockdown lifted. everyone can talk again.")
         else:
             send_groupme("there's no lockdown running right now.")
+
+        return True
+
+    if action == "admins":
+        roster = get_group_admin_map(group_key, force=True)
+        token_ids = get_admin_user_ids()
+        names = list(roster.values())
+        extra = len([uid for uid in token_ids if uid not in roster])
+
+        if not roster:
+            send_groupme(
+                "i couldn't read this group's admin list, so right now i only listen to the "
+                f"{len(token_ids)} dev account(s). check the render logs."
+            )
+        else:
+            note = f" (+{extra} dev account(s))" if extra else ""
+            send_groupme(("i listen to these admins: " + ", ".join(names) + note)[:900])
 
         return True
 
@@ -3217,8 +3458,8 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
                          f"{KICK_CONFIRM_SECONDS} seconds).")
             return True
 
-        if pending["user_id"] in get_protected_user_ids():
-            send_groupme("i can't kick the dev or a bot admin account.")
+        if pending["user_id"] in get_protected_user_ids(group_key):
+            send_groupme("i can't kick the dev or a group admin.")
             return True
 
         if not remove_group_member(group_key, pending["membership_id"]):
@@ -3247,8 +3488,8 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
 
     target_name = clean_display_name(target_name)
 
-    if target_id in get_protected_user_ids():
-        send_groupme("i can't silence or kick the dev or a bot admin account.")
+    if target_id in get_protected_user_ids(group_key):
+        send_groupme("i can't silence or kick the dev or a group admin.")
         return True
 
     if action == "kick":
@@ -3452,13 +3693,10 @@ def handle_webhook():
 
     message = (data.get("text") or "").strip()
 
-    if not message:
-        return "", 200
-
     sender_id = str(data.get("sender_id") or "unknown")
     sender_name = data.get("name") or "Someone"
     message_id = data.get("id")
-    group_id = str(data.get("group_id") or data.get("conversation_id") or "")
+    group_id = str(data.get("group_id") or data.get("conversation_id") or GROUPME_GROUP_ID or "")
 
     with state_lock:
         if already_processed(message_id):
@@ -3474,8 +3712,36 @@ def handle_webhook():
         delete_verified_message(group_id, message_id, sender_id, "silenced member")
         return "", 200
 
-    if LINK_FILTER_ENABLED and has_disallowed_link(message) and not (is_gf and GIRLFRIEND_EXEMPT_FROM_LINK_FILTER):
-        admins = get_protected_user_ids()
+    verified_for_dev = None
+
+    if is_locked_down() and not (is_gf and GIRLFRIEND_EXEMPT_FROM_LOCKDOWN):
+        owner_id = get_dev_user_id()
+
+        if not owner_id:
+            print("SECURITY: lockdown is on but the dev account couldn't be "
+                  "confirmed. Ignoring this message and deleting nothing.")
+            return "", 200
+
+        allowed_ids = {owner_id}
+
+        if LOCKDOWN_EXEMPT_ADMINS:
+            allowed_ids |= get_admin_user_ids(group_id)
+
+        if sender_id not in allowed_ids:
+            if delete_verified_message(group_id, message_id, sender_id, "lockdown", message or None):
+                print(f"Lockdown: removed a message from {sender_name}.")
+
+            return "", 200
+
+        verified_for_dev = fetch_verified_message(group_id, message_id, sender_id, message or None)
+
+        if not verified_for_dev:
+            print("SECURITY: lockdown is on and a message claiming to be the dev "
+                  "couldn't be verified. Ignored.")
+            return "", 200
+
+    if LINK_FILTER_ENABLED and message and has_disallowed_link(message) and not (is_gf and GIRLFRIEND_EXEMPT_FROM_LINK_FILTER):
+        admins = get_admin_user_ids(group_id)
 
         if admins and sender_id not in admins:
             if delete_verified_message(group_id, message_id, sender_id, "non-music link", message):
@@ -3484,21 +3750,8 @@ def handle_webhook():
 
             return "", 200
 
-    verified_for_dev = None
-
-    if is_locked_down() and not (is_gf and GIRLFRIEND_EXEMPT_FROM_LOCKDOWN):
-        dev_id = get_dev_user_id()
-
-        if not dev_id or sender_id != dev_id:
-            print(f"Lockdown: ignoring {sender_name}.")
-            return "", 200
-
-        verified_for_dev = fetch_verified_message(group_id, message_id, sender_id, message)
-
-        if not verified_for_dev:
-            print("SECURITY: lockdown is on and a message claiming to be the dev "
-                  "couldn't be verified. Ignored.")
-            return "", 200
+    if not message:
+        return "", 200
 
     with state_lock:
         add_to_history(sender_id, sender_name, message)
@@ -3626,6 +3879,17 @@ def handle_webhook():
 
     return "", 200
 
+
+with state_lock:
+    if LOCKDOWN_ON_START and not lockdown_active:
+        lockdown_active = True
+        lockdown_until = time.time() + LOCKDOWN_DEFAULT_MINUTES * 60
+        save_moderation_state()
+
+    resume_until = lockdown_until if lockdown_active else 0.0
+
+if resume_until:
+    schedule_lockdown_timer(resume_until)
 
 print("Lockdown: "
       + ("dev token set" if GROUPME_ADMIN_TOKEN else "NO dev token (moderation disabled)")
