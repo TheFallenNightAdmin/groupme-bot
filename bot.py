@@ -87,13 +87,9 @@ LOCKDOWN_MAX_MINUTES = 240
 # admin stay active during a lockdown too.
 LOCKDOWN_EXEMPT_ADMINS = False
 
+# Single GroupMe user access token. Keep this value in Render environment variables.
 GROUPME_ADMIN_TOKEN = os.environ.get("GROUPME_ADMIN_TOKEN", "").strip()
-GROUPME_ADMIN_TOKEN2 = os.environ.get("GROUPME_ADMIN_TOKEN2", "").strip()
-
-GROUPME_ADMIN_TOKENS = []
-for _token in (GROUPME_ADMIN_TOKEN, GROUPME_ADMIN_TOKEN2):
-    if _token:
-        GROUPME_ADMIN_TOKENS.append(_token)
+GROUPME_ADMIN_TOKENS = [GROUPME_ADMIN_TOKEN] if GROUPME_ADMIN_TOKEN else []
 
 GROUPME_API_BASE = "https://api.groupme.com/v3"
 
@@ -2558,8 +2554,7 @@ def get_group_admin_ids(group_id):
 
 
 def get_admin_user_ids(group_id=None):
-    """Everyone Hax obeys outside a lockdown: the owners of GROUPME_ADMIN_TOKEN
-    and GROUPME_ADMIN_TOKEN2, plus every admin/owner of the group."""
+    """The owner of GROUPME_ADMIN_TOKEN plus every admin/owner of the group."""
     ids = set()
 
     for token in GROUPME_ADMIN_TOKENS:
@@ -2625,7 +2620,7 @@ def fetch_verified_message(group_id, message_id, sender_id, text=None):
 
 
 def delete_groupme_message(group_id, message_id):
-    """Delete a silenced member's message (tries the dev token, then the backup)."""
+    """Delete a silenced member's message using the configured dev token."""
     if not group_id or not message_id:
         print("Cannot delete silenced message: missing group_id or message_id.")
         return False
@@ -2636,14 +2631,14 @@ def delete_groupme_message(group_id, message_id):
 
     path = f"/conversations/{group_id}/messages/{message_id}"
 
-    for index, token in enumerate(GROUPME_ADMIN_TOKENS, start=1):
+    for token in GROUPME_ADMIN_TOKENS:
         result = groupme_admin_request("DELETE", path, token=token)
 
         if result is not None:
-            print(f"Deleted message {message_id} in group {group_id} using admin credential {index}.")
+            print(f"Deleted message {message_id} in group {group_id} using the configured admin token.")
             return True
 
-    print(f"Admin credentials failed to delete message {message_id} in group {group_id}.")
+    print(f"The configured admin token failed to delete message {message_id} in group {group_id}.")
     return False
 
 
@@ -2669,8 +2664,8 @@ def extract_mentioned_user_ids(message_record):
 
 
 def fetch_group(group_id):
-    """Load a group (with its member list). Tries each admin token in turn."""
-    for token in (GROUPME_ADMIN_TOKENS or [None]):
+    """Load a group (with its member list) using the configured admin token."""
+    for token in GROUPME_ADMIN_TOKENS:
         result = groupme_admin_request("GET", f"/groups/{group_id}", token=token)
 
         if not isinstance(result, dict):
@@ -2681,7 +2676,7 @@ def fetch_group(group_id):
         if isinstance(group, dict) and group.get("members") is not None:
             return group
 
-    print(f"Could not load the roster for group {group_id} with any admin token "
+    print(f"Could not load the roster for group {group_id} with the configured admin token "
           "(is the token's account a member of that group?).")
     return None
 
@@ -2746,7 +2741,7 @@ def find_membership_id(group, user_id):
 
 def remove_group_member(group_id, membership_id):
     """Remove a member from the group (the token's account must be an admin)."""
-    for index, token in enumerate(GROUPME_ADMIN_TOKENS, start=1):
+    for token in GROUPME_ADMIN_TOKENS:
         result = groupme_admin_request(
             "POST",
             f"/groups/{group_id}/members/{membership_id}/remove",
@@ -2754,10 +2749,10 @@ def remove_group_member(group_id, membership_id):
         )
 
         if result is not None:
-            print(f"Removed membership {membership_id} from group {group_id} using admin credential {index}.")
+            print(f"Removed membership {membership_id} from group {group_id} using the configured admin token.")
             return True
 
-    print(f"Admin credentials failed to remove membership {membership_id} from group {group_id}.")
+    print(f"The configured admin token failed to remove membership {membership_id} from group {group_id}.")
     return False
 
 
@@ -2990,7 +2985,6 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
             count = len(silenced_users.get(group_key, {}))
 
         print("Lockdown status requested: admin confirmed, "
-              f"backup token {'set' if GROUPME_ADMIN_TOKEN2 else 'not set'}, "
               f"webhook secret {'on' if WEBHOOK_SECRET else 'off'}.")
 
         if is_locked_down():
@@ -3526,10 +3520,15 @@ if resume_until:
 
 print("Lockdown: "
       + ("dev token set" if GROUPME_ADMIN_TOKEN else "NO dev token (moderation disabled)")
-      + ", backup token " + ("set" if GROUPME_ADMIN_TOKEN2 else "not set")
       + ", webhook secret " + ("ON" if WEBHOOK_SECRET else "off")
       + ", lockdown " + ("ON" if lockdown_active else "off")
       + ", link filter " + ("ON" if LINK_FILTER_ENABLED else "off") + ".")
+
+
+# ---------------------------------------------------------------------------
+# ADDITIVE SERVER-RULE ENFORCEMENT FOR THE MAIN GC AND EVERY GROUPME TOPIC
+# Existing bot features above are intentionally left in place.
+# ---------------------------------------------------------------------------
 
 RULES_PARENT_GROUP_ID = os.environ.get("RULES_PARENT_GROUP_ID", GROUPME_GROUP_ID).strip()
 RULES_STATE_FILE = os.environ.get("RULES_STATE_FILE", "rules_enforcement_state.json").strip()
@@ -3539,6 +3538,8 @@ RULES_FIRST_REMINDER_SECONDS = max(60, int(os.environ.get("RULES_FIRST_REMINDER_
 RULES_REPEAT_REMINDER_SECONDS = max(300, int(os.environ.get("RULES_REPEAT_REMINDER_SECONDS", "1800")))
 RULES_TOPIC_ID = os.environ.get("RULES_TOPIC_ID", "").strip()
 
+# Explicit topic IDs supplied by the GC owner. These are used even if
+# GroupMe's undocumented /subgroups discovery endpoint returns nothing.
 RULES_EXPLICIT_TOPICS = {
     "119221904": "Bot Behavior and commands",
     "114580368": "Introduce Yourself",
@@ -3581,6 +3582,7 @@ RULES_NSFW_MODEL = os.environ.get("NSFW_MODEL_NAME", "Falconsai/nsfw_image_detec
 RULES_NSFW_ENABLED = os.environ.get("NSFW_SCAN_ENABLED", "on").strip().lower() not in ("0", "off", "false", "no")
 RULES_POLITICS_ENABLED = os.environ.get("POLITICAL_FILTER", "on").strip().lower() not in ("0", "off", "false", "no")
 
+# Phrase-oriented checks avoid a few obvious substring false positives.
 RULES_POLITICAL_TERMS = (
     "politics", "political", "abortion", "pro-life", "pro life", "pro-choice", "pro choice",
     "democrat", "democrats", "republican", "republicans", "election", "elections",
@@ -3591,10 +3593,10 @@ RULES_POLITICAL_TERMS = (
 
 _rules_state_lock = threading.RLock()
 _rules_state = {
-    "seen": {}, 
-    "joins": {}, 
+    "seen": {},                 # conversation_id -> bounded list of seen message IDs
+    "joins": {},                # user_id -> join/reminder/ack state
     "rules_message_id": RULES_MESSAGE_ID or None,
-    "topic_ids": {},
+    "topic_ids": {},            # topic_id -> topic name
     "last_topic_refresh": 0,
     "notice_times": {},
 }
@@ -3688,7 +3690,8 @@ def _rules_extract_topics(parent_id):
         if topics:
             break
 
-
+    # The parent message history also records topic-creation events. This is
+    # a fallback if GroupMe's undocumented subgroup listing is unavailable.
     for msg in _rules_fetch_messages(parent_id, 100):
         event = msg.get("event") if isinstance(msg, dict) else None
         if not isinstance(event, dict) or event.get("type") != "group.subgroup_created":
@@ -3715,7 +3718,8 @@ def _rules_refresh_topics(force=False):
     merged = dict(RULES_EXPLICIT_TOPICS)
     merged.update(existing)
     merged.update(discovered)
-
+    # The owner-provided names/IDs are authoritative if discovery reports
+    # stale or differently formatted topic metadata.
     merged.update(RULES_EXPLICIT_TOPICS)
     with _rules_state_lock:
         _rules_state["topic_ids"] = merged
@@ -3797,7 +3801,7 @@ def _rules_delete(conversation_id, message, reason, topic_name):
     message_id = message.get("id")
     if not message_id:
         return False
-
+    # Topic IDs are conversation IDs for the authenticated GroupMe API.
     deleted = delete_groupme_message(str(conversation_id), str(message_id))
     if deleted:
         sender_name = str(message.get("name") or "that member")
@@ -3819,14 +3823,17 @@ def _rules_process_user_message(conversation_id, conversation_name, message):
         return
     text_value = str(message.get("text") or "")
 
+    # Rule 1 applies in the main GC and every topic, including admin messages.
     if LINK_FILTER_ENABLED and text_value and has_disallowed_link(text_value):
         _rules_delete(conversation_id, message, "link", conversation_name)
         return
 
+    # Rule 6: no political topics, including abortion discussions.
     if RULES_POLITICS_ENABLED and text_value and _rules_politics_match(text_value):
         _rules_delete(conversation_id, message, "politics", conversation_name)
         return
 
+    # Rule 2: scan every attached image with the selected local HF classifier.
     if RULES_NSFW_ENABLED:
         attachments = message.get("attachments") or []
         for attachment in attachments:
@@ -3868,7 +3875,7 @@ def _rules_record_join_event(message):
             continue
         with _rules_state_lock:
             joins = _rules_state.setdefault("joins", {})
-
+            # Do not reset an existing join timer for duplicate system events.
             joins.setdefault(user_id, {
                 "name": str(user.get("nickname") or user.get("name") or user_id),
                 "joined_at": time.time(),
@@ -3893,7 +3900,7 @@ def _rules_find_rules_message(rules_topic_id):
         for item in messages:
             if str(item.get("id")) == RULES_MESSAGE_ID:
                 return item
-   
+        # Fetch a direct message detail endpoint where supported.
         for token in GROUPME_ADMIN_TOKENS:
             result = groupme_admin_request("GET", f"/groups/{rules_topic_id}/messages/{RULES_MESSAGE_ID}", token=token)
             body = _rules_unwrap(result)
@@ -3944,7 +3951,9 @@ def _rules_check_new_member_acknowledgments():
     if not rules_message:
         print("Rules onboarding: couldn't identify the existing rules post in the Rules topic.")
         return
-
+    # GroupMe's documented `favorited_by` is the list of users who liked the
+    # message. The group must have its like icon configured as 👍 for this to
+    # represent the requested thumbs-up specifically.
     favorited_by = {str(uid) for uid in (rules_message.get("favorited_by") or [])}
     now = time.time()
     changed = False
@@ -4037,9 +4046,10 @@ def _rules_poll_conversation(conversation_id, conversation_name, first_seen=Fals
     _rules_latest_messages[str(conversation_id)] = messages
     seen_map = _rules_state.setdefault("seen", {})
     seen = set(str(item) for item in (seen_map.get(str(conversation_id)) or []))
-    ordered = list(reversed(messages))
+    ordered = list(reversed(messages))  # GroupMe returns newest-first.
     if str(conversation_id) not in seen_map or first_seen:
-
+        # On first deployment/topic discovery, baseline the history. Do not
+        # retroactively moderate old posts or treat old members as new joins.
         seen_map[str(conversation_id)] = [str(item.get("id")) for item in messages if item.get("id")][-1500:]
         _rules_save_state()
         return
@@ -4056,7 +4066,7 @@ def _rules_poll_conversation(conversation_id, conversation_name, first_seen=Fals
             _rules_process_user_message(conversation_id, conversation_name, item)
         seen.add(message_id)
     if newly_seen:
-  
+        # Retain a bounded ID window so the poller does not process messages twice.
         combined = list(seen_map.get(str(conversation_id)) or []) + newly_seen
         seen_map[str(conversation_id)] = combined[-1500:]
         _rules_save_state()
@@ -4070,7 +4080,7 @@ def _rules_poller_loop():
         print("Rules topic poller disabled: set GROUPME_GROUP_ID to the parent GC ID (or RULES_PARENT_GROUP_ID).")
         return
     print(f"Rules poller starting: parent GC {RULES_PARENT_GROUP_ID}; {len(RULES_EXPLICIT_TOPICS)} owner-supplied topics configured.")
-    
+    # First poll establishes baselines; subsequent polls only handle new messages.
     while True:
         try:
             topics = _rules_refresh_topics(force=False)
@@ -4093,6 +4103,9 @@ def _rules_start_poller():
     thread = threading.Thread(target=_rules_poller_loop, name="groupme-rules-poller", daemon=True)
     thread.start()
 
+
+# Add the server rules to Hax's existing AI context without replacing its
+# current personality, history, or response-generation behavior.
 _original_build_messages_for_rules = build_messages
 
 
