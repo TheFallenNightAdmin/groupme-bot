@@ -3913,6 +3913,38 @@ RULES_TOPIC_REFRESH_SECONDS = max(60, int(os.environ.get("RULES_TOPIC_REFRESH_SE
 RULES_FIRST_REMINDER_SECONDS = max(60, int(os.environ.get("RULES_FIRST_REMINDER_SECONDS", "300")))
 RULES_REPEAT_REMINDER_SECONDS = max(300, int(os.environ.get("RULES_REPEAT_REMINDER_SECONDS", "1800")))
 RULES_TOPIC_ID = os.environ.get("RULES_TOPIC_ID", "").strip()
+
+# Explicit topic IDs supplied by the GC owner. These are used even if
+# GroupMe's undocumented /subgroups discovery endpoint returns nothing.
+RULES_EXPLICIT_TOPICS = {
+    "119221904": "Bot Behavior and commands",
+    "114580368": "Introduce Yourself",
+    "114579217": "Rates",
+    "118843855": "Rules",
+    "117133291": "Workout/exercise",
+    "116180021": "DMs Open Or Closed",
+    "114579658": "Freak Topic",
+    "118067511": "The Blacklist",
+    "114579220": "Poems",
+    "114579137": "Memes",
+    "114579139": "Music",
+    "114853483": "Clipped and quotes",
+    "119217073": "Food",
+    "116515897": "Shipping for singles",
+    "119217089": "Gamer Tags",
+    "115744868": "Art",
+    "114579242": "Pets",
+    "115144331": "Venting",
+    "114579616": "Report The Weirdos",
+    "116218332": "Bars Tho",
+    "117641264": "Carssss",
+    "118307085": "Religion",
+    "116078605": "Books/reading",
+    "114579243": "Fights",
+    "119222034": "Complaints about stuff",
+}
+RULES_COMPLAINTS_TOPIC_ID = "119222034"
+RULES_COMPLAINTS_REPLY = "we're sorry we'll get to this soon"
 RULES_TOPIC_NAMES = {
     item.strip().casefold()
     for item in os.environ.get("RULES_TOPIC_NAMES", "rules,server rules,gc rules").split(",")
@@ -4059,8 +4091,12 @@ def _rules_refresh_topics(force=False):
     if not due:
         return existing
     discovered = _rules_extract_topics(parent_id)
-    merged = dict(existing)
+    merged = dict(RULES_EXPLICIT_TOPICS)
+    merged.update(existing)
     merged.update(discovered)
+    # The owner-provided names/IDs are authoritative if discovery reports
+    # stale or differently formatted topic metadata.
+    merged.update(RULES_EXPLICIT_TOPICS)
     with _rules_state_lock:
         _rules_state["topic_ids"] = merged
         _rules_state["last_topic_refresh"] = now
@@ -4331,6 +4367,54 @@ def _rules_check_new_member_acknowledgments():
         _rules_save_state()
 
 
+def _rules_send_topic_message(conversation_id, message_text):
+    """Send into a topic conversation using the authenticated GroupMe API."""
+    if not conversation_id or not GROUPME_ADMIN_TOKENS:
+        print("Topic reply skipped: missing conversation ID or admin token.")
+        return False
+    import uuid
+    payload = {"message": {"source_guid": str(uuid.uuid4()), "text": str(message_text)[:1000]}}
+    for token in GROUPME_ADMIN_TOKENS:
+        result = groupme_admin_request(
+            "POST", f"/groups/{conversation_id}/messages", token=token,
+            json=payload,
+        )
+        if result is not None:
+            print(f"Topic reply accepted for conversation {conversation_id}.")
+            return True
+    print(f"Topic reply FAILED for conversation {conversation_id}; GroupMe rejected the send request.")
+    return False
+
+
+def _rules_handle_complaint(conversation_id, message):
+    if str(conversation_id) != RULES_COMPLAINTS_TOPIC_ID:
+        return
+    if not isinstance(message, dict) or message.get("system"):
+        return
+    if str(message.get("sender_type") or "user").casefold() not in ("user", ""):
+        return
+    sender_id = str(message.get("user_id") or message.get("sender_id") or "")
+    if not sender_id:
+        return
+    bot_user_id = str(get_account_id(GROUPME_ADMIN_TOKEN) or "")
+    if bot_user_id and sender_id == bot_user_id:
+        return
+    message_id = str(message.get("id") or "")
+    if not message_id:
+        return
+    with _rules_state_lock:
+        replied = _rules_state.setdefault("complaints_replied", [])
+        if message_id in replied:
+            return
+    if _rules_send_topic_message(RULES_COMPLAINTS_TOPIC_ID, RULES_COMPLAINTS_REPLY):
+        with _rules_state_lock:
+            replied = _rules_state.setdefault("complaints_replied", [])
+            if message_id not in replied:
+                replied.append(message_id)
+                _rules_state["complaints_replied"] = replied[-2000:]
+        _rules_save_state()
+
+
 def _rules_poll_conversation(conversation_id, conversation_name, first_seen=False):
     messages = _rules_fetch_messages(conversation_id, 100)
     if not messages:
@@ -4354,6 +4438,7 @@ def _rules_poll_conversation(conversation_id, conversation_name, first_seen=Fals
         if str(conversation_id) == str(RULES_PARENT_GROUP_ID):
             _rules_record_join_event(item)
         if not item.get("system"):
+            _rules_handle_complaint(conversation_id, item)
             _rules_process_user_message(conversation_id, conversation_name, item)
         seen.add(message_id)
     if newly_seen:
@@ -4370,13 +4455,15 @@ def _rules_poller_loop():
     if not RULES_PARENT_GROUP_ID:
         print("Rules topic poller disabled: set GROUPME_GROUP_ID to the parent GC ID (or RULES_PARENT_GROUP_ID).")
         return
-    print("Rules poller starting for the main GC and all discovered topics.")
+    print(f"Rules poller starting: parent GC {RULES_PARENT_GROUP_ID}; {len(RULES_EXPLICIT_TOPICS)} owner-supplied topics configured.")
     # First poll establishes baselines; subsequent polls only handle new messages.
     while True:
         try:
             topics = _rules_refresh_topics(force=False)
+            print(f"Rules poller cycle: checking main GC and {len(topics)} topics.")
             _rules_poll_conversation(RULES_PARENT_GROUP_ID, "Main GC")
             for topic_id, topic_name in list(topics.items()):
+                print(f"Rules poller: checking topic '{topic_name}' ({topic_id}).")
                 _rules_poll_conversation(topic_id, topic_name)
             _rules_check_new_member_acknowledgments()
         except Exception as error:
