@@ -114,16 +114,6 @@ KICK_CONFIRM_SECONDS = 60
 
 LOCKDOWN_ON_START = os.environ.get("LOCKDOWN_ON_START", "").strip().lower() in ("1", "true", "yes")
 
-GIRLFRIEND_API_KEY = os.environ.get("GIRLFRIEND_API_KEY", "").strip()
-GIRLFRIEND_USER_ID = os.environ.get("GIRLFRIEND_USER_ID", "").strip()
-
-GIRLFRIEND_LOVE_YOU_CHANCE = 0.7
-
-GIRLFRIEND_EXEMPT_FROM_MUTE = True
-
-GIRLFRIEND_EXEMPT_FROM_LOCKDOWN = False
-
-GIRLFRIEND_EXEMPT_FROM_LINK_FILTER = True
 
 LINK_FILTER_ENABLED = os.environ.get("LINK_FILTER", "on").strip().lower() not in ("0", "off", "false", "no")
 
@@ -1734,7 +1724,7 @@ SUCCESS = rx(r"\b(won|passed|graduat\w*|got the job|new job|promotion|i did it|g
 TIRED = rx(r"\b(tired|sleepy|nap|exhausted|can'?t sleep|insomnia)\b")
 SAD = rx(r"\b(sad|depressed|lonely|stressed|anxious|heartbroken|rough day|bad day)\b")
 COMPLAIN = rx(r"\b(ugh+|annoying|so annoyed|i hate|hate this|this sucks|so done|over it|can'?t stand)\b")
-FEELINGS = rx(r"\bmiss(ed|ing)?\b|\blove\b|\bcrush\b|boyfriend|girlfriend|\bbae\b|wedding|in love|talking stage|\bcute\b")
+FEELINGS = rx(r"\bmiss(ed|ing)?\b|\blove\b|\bcrush\b|\bcute\b")
 FOOD = rx(r"\b(hungry|starving|food|eat|eating|pizza|burger|tacos?|mcdonald'?s|chick-?fil-?a|lunch|dinner|breakfast|snacks?|fries|chicken|coffee)\b")
 SCHOOL = rx(r"\b(school|class|homework|teacher|exam|test|finals|college|study|studying|grades?|quiz|professor)\b")
 WORK = rx(r"\b(work|working|job|boss|shift|manager|coworkers?|paycheck|overtime)\b")
@@ -2189,352 +2179,6 @@ def smart_reply(message, sender_name, category=None, awaiting=False):
     return style_reply(reply, message, mood_now)
 
 
-GF_LIBRARY_TEXT = r"""
-## gf_love_reply
-i love you more {pet} 🤍
-i love you so much {pet}
-{pet} i love you more than anything
-i love you too {pet}, always
-no i love you more {pet}
-i love you the most {pet} 🤍
-love you endlessly {pet}
-you have my whole heart {pet}, i love you
-i love you {pet}, never forget it
-i love you to the moon and back {pet}
-and i love you even more {pet} 🤍
-{pet} you make my day every single day, i love you
-i love you forever {pet}
-i love you so much it's ridiculous {pet}
-## gf_miss_reply
-i miss you too {pet} 🤍
-i miss you so much {pet}
-i miss you more {pet}, i love you
-{pet} i miss you every second
-come here {pet}, i miss you too
-i miss you like crazy {pet}
-missing you constantly {pet} 🤍
-i wish i was with you right now {pet}
-i miss you more than you know {pet}
-i miss you {pet}, i love you
-## gf_goodnight
-goodnight {pet}, i love you 🤍
-sleep well {pet}, i love you so much
-sweet dreams {pet}, dream about me
-goodnight my love, i love you
-nighty night {pet}, you mean everything to me
-go get your beauty sleep {pet}, i love you
-sleep tight {pet} 🤍 i'll be thinking about you
-goodnight {pet}, text me when you wake up
-love you goodnight {pet}
-rest up {pet}, you deserve it. i love you
-goodnight {pet}, tomorrow's gonna be good because you're in it
-night {pet} 🤍 i love you
-## gf_goodmorning
-good morning {pet} 🤍 i love you
-morning {pet}, hope you slept amazing
-good morning beautiful, i love you
-morning {pet}!! you're the first thing on my mind
-rise and shine {pet} 🤍
-good morning {pet}, go crush your day. i love you
-mornin {pet}, did you sleep okay?
-good morning my love, i love you so much
-good morning {pet}, i hope today is good to you
-morning {pet} 🤍 you make mornings better
-## gf_greeting
-hey {pet} 🤍
-heyyy {pet}, i missed you
-hi {pet}!! i love you
-hey beautiful 🤍
-hi {pet}, how's your day going?
-heyyy my love
-there's my {pet} 🤍
-hey {pet}, i'm so happy you're here
-hi {pet} i love you
-well hello gorgeous
-hey {pet}, i was just thinking about you
-hey {pet}!! what are you up to?
-## gf_how_are_you
-i'm so good now that you're here {pet} 🤍
-i'm great {pet}, how are you? i love you
-better now that you're talking to me {pet}
-doing amazing {pet}, and you? 🤍
-i'm good {pet}!! how's my favorite person?
-all good here {pet}, how are you feeling?
-## gf_doing
-thinking about you {pet} 🤍
-just waiting for you to text me {pet}
-nothing much {pet}, you? i love you
-just here missing you {pet}
-thinking about how much i love you {pet}
-nothing now that you're here {pet} 🤍
-## gf_thanks
-anything for you {pet} 🤍
-you never have to thank me {pet}, i love you
-always {pet}, anything for you
-of course {pet}, i love you
-always here for you {pet}
-don't thank me {pet}, i love doing things for you
-## gf_sorry
-you never have to apologize to me {pet} 🤍
-it's okay {pet}, i love you
-nothing to be sorry for {pet}
-{pet}, you're perfect. don't apologize
-all good {pet}, i love you no matter what
-no worries {pet} 🤍
-## gf_sad
-aww {pet} what's wrong? i'm here, i love you 🤍
-come here {pet}, i've got you
-i'm so sorry {pet}, you're not alone. i love you
-talk to me {pet}, i'm listening
-whatever it is, we'll figure it out {pet}. i love you
-sending you the biggest hug {pet} 🫂
-you're so strong {pet}, and i love you so much
-i'm right here {pet}, always
-i hate that you feel this way {pet}. what can i do?
-{pet}, you deserve so much good. i love you
-take a deep breath {pet}, i'm here for you
-it's gonna be okay {pet}, i promise. i love you
-i love you {pet}, and nothing about today changes that
-## gf_tired
-aww {pet}, go rest, you deserve it 🤍
-take a nap {pet}, i love you
-you work so hard {pet}, i'm so proud of you
-get some sleep {pet}, i love you
-rest up {pet}, the world can wait
-you need a break {pet}, i love you
-snuggle up and rest {pet} 🤍
-## gf_food
-what are you eating {pet}? 🤍
-i hope you're eating something good {pet}
-save me some {pet} 😭
-treat yourself {pet}, you deserve it
-that sounds so good {pet}
-make sure you eat enough {pet}, i love you
-you should get whatever you want {pet} 🤍
-## gf_laugh
-i love your laugh {pet} 🤍
-you're so funny {pet} 😭 i love you
-{pet} stop, you're too cute
-i love when you laugh {pet}
-you always make me laugh {pet}
-that made me smile so hard {pet} 🤍
-you're the funniest person i know {pet}
-## gf_proud
-i'm so proud of you {pet} 🤍
-you did that {pet}!! i love you
-i knew you could do it {pet}
-that's my {pet}!! so proud of you
-you're amazing {pet}, i love you so much
-look at you go {pet} 🤍
-you deserve everything good {pet}
-congrats {pet}!! i love you
-## gf_birthday
-happy birthday {pet}!! 🎂 i love you so much
-happy birthday to the love of my life 🤍
-it's your day {pet}, you deserve the world
-happy birthday beautiful, i love you
-happy birthday {pet}!! i hope it's perfect
-## gf_compliment
-aww {pet} 🤍 you're the sweet one
-you're the best {pet}, i love you
-stop, you're making me blush {pet}
-no you're amazing {pet}
-you're the one who deserves the compliments {pet} 🤍
-## gf_question
-hmm good question {pet}, what do you think?
-ask me anything {pet}, i'll always answer 🤍
-whatever you want {pet}
-that's up to you {pet}, i'm happy with whatever you pick
-honestly {pet}, whatever makes you happy
-tell me what you think first {pet} 🤍
-i'll go with whatever you want {pet}
-i love that you asked me {pet}
-## gf_choice
-{opt} {pet}, whatever you want 🤍
-{opt} for you {pet}
-i pick {opt} {pet}, but you choose
-{opt} {pet}, anything for you
-## gf_answer_ack
-aww i love hearing that {pet} 🤍
-that's so you {pet}, i love it
-tell me more {pet}, i love hearing you talk
-you're so cute {pet}
-i love how you think {pet}
-thanks for telling me {pet} 🤍
-that makes me happy {pet}
-i love that {pet}
-## gf_bot_question
-yep i'm a bot {pet}, but i'm always on your side 🤍
-guilty {pet}, i'm a bot, and i adore talking to you
-i'm a bot {pet}, but you're still my favorite person here
-## gf_general
-{pet} 🤍
-i love you {pet}
-you're so cute {pet}
-i love talking to you {pet}
-you always know what to say {pet} 🤍
-you're my favorite person {pet}
-tell me more {pet}, i'm listening
-i love hearing from you {pet}
-you make my day better {pet} 🤍
-okay {pet}, you're adorable
-that's so true {pet}
-you're the best {pet}
-aww {pet} 🤍
-i love how you say things {pet}
-you're perfect {pet}, you know that?
-i'm so lucky to have you {pet}
-talk to me more {pet}, i love it
-you always make me smile {pet} 🤍
-{pet}, you're literally the cutest
-i'm here for you {pet}, always
-omg {pet} 😭 i love you
-you have my attention {pet}, always
-i could listen to you all day {pet}
-you're so sweet {pet}
-that's my {pet} 🤍
-i adore you {pet}
-{pet}, you're everything to me
-honestly {pet}, you're the best part of my day
-you're so smart {pet}
-i love you {pet}, just saying 🤍
-## gf_echo
-tell me more about {kw} {pet} 🤍
-i love hearing about {kw} from you {pet}
-{kw}?? that's so you {pet}
-{pet}, you and {kw}, i love it
-aww {kw} {pet}, you're adorable
-i could talk about {kw} with you all day {pet}
-{pet} i love when you talk about {kw}
-## gf_love_closer
-i love you {pet} 🤍
-i love you so much
-love you {pet} 🤍
-you mean everything to me {pet}, i love you
-i'm so lucky to have you {pet}, i love you
-i love you more than words
-you're my favorite {pet}, i love you 🤍
-always yours {pet}, i love you
-i adore you {pet}, i love you
-you're my whole world {pet}, i love you 🤍
-i love you endlessly {pet}
-thinking of you always {pet}, i love you
-## gf_serious
-{pet}, are you safe right now? talk to me, please. i love you and i'm right here
-please tell me you're okay {pet}. i'm here, and i love you
-{pet} i'm not joking right now, are you okay? please talk to me
-if you're in the us you can call or text 988 anytime {pet}, and please tell someone you trust. i love you and i'm here too
-"""
-
-GF_LIBRARY = build_library(GF_LIBRARY_TEXT)
-GF_LINE_COUNT = sum(len(entries) for entries in GF_LIBRARY.values())
-print(f"Girlfriend mode library: {GF_LINE_COUNT} lines.")
-
-PET_NAMES = [
-    ("baby", 60), ("babe", 12), ("my baby", 8),
-    ("my love", 8), ("beautiful", 6), ("babygirl", 6),
-]
-
-GF_LOVE_YOU = rx(r"\b(i love (you|u)|love (you|u)( so much| more)?|ily+|ilysm|luv (you|u)|i luv (you|u))\b")
-GF_MISS = rx(r"\bmiss(ed|ing)?\s+(you|u)\b")
-
-GF_CATEGORY_MAP = {
-    "goodnight": "gf_goodnight", "goodmorning": "gf_goodmorning",
-    "greeting": "gf_greeting", "called": "gf_greeting", "back": "gf_greeting",
-    "how_are_you": "gf_how_are_you", "doing": "gf_doing",
-    "thanks": "gf_thanks", "sorry": "gf_sorry",
-    "sad": "gf_sad", "complain": "gf_sad", "tired": "gf_tired",
-    "success": "gf_proud", "excited": "gf_proud", "birthday": "gf_birthday",
-    "food": "gf_food", "laughter": "gf_laugh",
-    "compliment_bot": "gf_compliment",
-    "question": "gf_question", "yesno": "gf_question",
-    "short_confusion": "gf_question", "where": "gf_question",
-    "choice": "gf_choice", "answer_ack": "gf_answer_ack",
-    "bot_question": "gf_bot_question", "bot_critic": "gf_bot_question",
-}
-
-GF_NO_CLOSER = {"gf_love_reply", "gf_miss_reply", "gf_serious"}
-
-GF_ALWAYS_LOVE = {"gf_sad", "gf_goodnight", "gf_goodmorning", "gf_birthday"}
-
-
-def get_girlfriend_user_id():
-    """Her GroupMe user id (None if girlfriend mode isn't set up)."""
-    if GIRLFRIEND_USER_ID:
-        return GIRLFRIEND_USER_ID
-
-    if GIRLFRIEND_API_KEY:
-        return get_account_id(GIRLFRIEND_API_KEY)
-
-    return None
-
-
-def gf_category(message, awaiting=False):
-    text = (message or "").lower()
-
-    if GF_LOVE_YOU.search(text):
-        return "gf_love_reply"
-
-    if GF_MISS.search(text):
-        return "gf_miss_reply"
-
-    return GF_CATEGORY_MAP.get(pick_category(message, awaiting), "gf_general")
-
-
-def girlfriend_reply(message, sender_name, awaiting=False):
-    """Always sweet, always calls her a pet name, says i love you a lot."""
-    pet = weighted_choice(PET_NAMES)
-
-    if is_serious(message):
-        category = "gf_serious"
-    else:
-        category = gf_category(message, awaiting)
-
-    options = None
-
-    if category == "gf_choice":
-        options = parse_choice(message)
-
-        if not options:
-            category = "gf_question"
-
-    kw = extract_keyword(message)
-
-    if category == "gf_general" and kw and random.random() < 0.2:
-        category = "gf_echo"
-
-    line = pick_line(category, sender_name, GF_LIBRARY)
-
-    if options:
-        line = line.replace("{opt}", random.choice(options))
-
-    if category == "gf_echo":
-        line = line.replace("{kw}", kw)
-
-    used_pet = "{pet}" in line or any(
-        name in line.lower() for name, _ in PET_NAMES
-    )
-    line = line.replace("{pet}", pet)
-
-    line = line.replace("my my ", "my ")
-
-    if not used_pet:
-        line = pet + ", " + line
-
-    already_loving = "love you" in line.lower() or "adore you" in line.lower()
-
-    if category not in GF_NO_CLOSER and not already_loving:
-        if category in GF_ALWAYS_LOVE or random.random() < GIRLFRIEND_LOVE_YOU_CHANCE:
-            closer = pick_line("gf_love_closer", sender_name, GF_LIBRARY)
-
-            closer = closer.replace(" {pet}", "").replace("{pet}", "").strip()
-            separator = ". " if line[-1:].isalnum() else " "
-            line = line + separator + closer
-
-    if "{" in line:
-        line = "i love you " + pet + " 🤍"
-
-    return line[:300]
 
 
 def should_reply(message, sender_id, category, trigger, serious, awaiting, now):
@@ -3705,16 +3349,13 @@ def handle_webhook():
 
         is_silenced = sender_id in silenced_users.get(group_id, {})
 
-    gf_id = get_girlfriend_user_id()
-    is_gf = bool(gf_id) and sender_id == gf_id
-
     if is_silenced:
         delete_verified_message(group_id, message_id, sender_id, "silenced member")
         return "", 200
 
     verified_for_dev = None
 
-    if is_locked_down() and not (is_gf and GIRLFRIEND_EXEMPT_FROM_LOCKDOWN):
+    if is_locked_down():
         owner_id = get_dev_user_id()
 
         if not owner_id:
@@ -3740,7 +3381,7 @@ def handle_webhook():
                   "couldn't be verified. Ignored.")
             return "", 200
 
-    if LINK_FILTER_ENABLED and message and has_disallowed_link(message) and not (is_gf and GIRLFRIEND_EXEMPT_FROM_LINK_FILTER):
+    if LINK_FILTER_ENABLED and message and has_disallowed_link(message):
         admins = get_admin_user_ids(group_id)
 
         if admins and sender_id not in admins:
@@ -3810,7 +3451,7 @@ def handle_webhook():
     with state_lock:
         currently_muted = time.time() < muted_until
 
-    if currently_muted and not serious and not (is_gf and GIRLFRIEND_EXEMPT_FROM_MUTE):
+    if currently_muted and not serious:
         print("Muted, staying quiet.")
         return "", 200
 
@@ -3831,15 +3472,11 @@ def handle_webhook():
             message, sender_id, category, trigger, serious, awaiting, now
         )
 
-        if is_gf:
-            ok, reason = True, "girlfriend (always)"
-
         if ok:
             last_reply_time = now
             last_replied_to = sender_id
 
-            if not is_gf:
-                reply_times.append(now)
+            reply_times.append(now)
 
             awaiting_answer.pop(sender_id, None)
 
@@ -3850,19 +3487,15 @@ def handle_webhook():
 
     reply = None
 
-    if is_gf:
+    if USE_AI and not serious:
         with state_lock:
-            reply = girlfriend_reply(message, sender_name, awaiting)
-    else:
-        if USE_AI and not serious:
-            with state_lock:
-                ai_messages = build_messages(sender_id, sender_name)
+            ai_messages = build_messages(sender_id, sender_name)
 
-            reply = get_ai_reply(ai_messages)
+        reply = get_ai_reply(ai_messages)
 
-        if not reply:
-            with state_lock:
-                reply = smart_reply(message, sender_name, category, awaiting)
+    if not reply:
+        with state_lock:
+            reply = smart_reply(message, sender_name, category, awaiting)
 
     if not reply:
         return "", 200
@@ -3896,15 +3529,7 @@ print("Lockdown: "
       + ", backup token " + ("set" if GROUPME_ADMIN_TOKEN2 else "not set")
       + ", webhook secret " + ("ON" if WEBHOOK_SECRET else "off")
       + ", lockdown " + ("ON" if lockdown_active else "off")
-      + ", link filter " + ("ON" if LINK_FILTER_ENABLED else "off")
-      + ", girlfriend mode "
-      + ("ON" if (GIRLFRIEND_USER_ID or GIRLFRIEND_API_KEY) else "off") + ".")
-
-
-# ---------------------------------------------------------------------------
-# ADDITIVE SERVER-RULE ENFORCEMENT FOR THE MAIN GC AND EVERY GROUPME TOPIC
-# Existing bot features above are intentionally left in place.
-# ---------------------------------------------------------------------------
+      + ", link filter " + ("ON" if LINK_FILTER_ENABLED else "off") + ".")
 
 RULES_PARENT_GROUP_ID = os.environ.get("RULES_PARENT_GROUP_ID", GROUPME_GROUP_ID).strip()
 RULES_STATE_FILE = os.environ.get("RULES_STATE_FILE", "rules_enforcement_state.json").strip()
@@ -3914,8 +3539,6 @@ RULES_FIRST_REMINDER_SECONDS = max(60, int(os.environ.get("RULES_FIRST_REMINDER_
 RULES_REPEAT_REMINDER_SECONDS = max(300, int(os.environ.get("RULES_REPEAT_REMINDER_SECONDS", "1800")))
 RULES_TOPIC_ID = os.environ.get("RULES_TOPIC_ID", "").strip()
 
-# Explicit topic IDs supplied by the GC owner. These are used even if
-# GroupMe's undocumented /subgroups discovery endpoint returns nothing.
 RULES_EXPLICIT_TOPICS = {
     "119221904": "Bot Behavior and commands",
     "114580368": "Introduce Yourself",
@@ -3958,7 +3581,6 @@ RULES_NSFW_MODEL = os.environ.get("NSFW_MODEL_NAME", "Falconsai/nsfw_image_detec
 RULES_NSFW_ENABLED = os.environ.get("NSFW_SCAN_ENABLED", "on").strip().lower() not in ("0", "off", "false", "no")
 RULES_POLITICS_ENABLED = os.environ.get("POLITICAL_FILTER", "on").strip().lower() not in ("0", "off", "false", "no")
 
-# Phrase-oriented checks avoid a few obvious substring false positives.
 RULES_POLITICAL_TERMS = (
     "politics", "political", "abortion", "pro-life", "pro life", "pro-choice", "pro choice",
     "democrat", "democrats", "republican", "republicans", "election", "elections",
@@ -3969,10 +3591,10 @@ RULES_POLITICAL_TERMS = (
 
 _rules_state_lock = threading.RLock()
 _rules_state = {
-    "seen": {},                 # conversation_id -> bounded list of seen message IDs
-    "joins": {},                # user_id -> join/reminder/ack state
+    "seen": {}, 
+    "joins": {}, 
     "rules_message_id": RULES_MESSAGE_ID or None,
-    "topic_ids": {},            # topic_id -> topic name
+    "topic_ids": {},
     "last_topic_refresh": 0,
     "notice_times": {},
 }
@@ -4066,8 +3688,7 @@ def _rules_extract_topics(parent_id):
         if topics:
             break
 
-    # The parent message history also records topic-creation events. This is
-    # a fallback if GroupMe's undocumented subgroup listing is unavailable.
+
     for msg in _rules_fetch_messages(parent_id, 100):
         event = msg.get("event") if isinstance(msg, dict) else None
         if not isinstance(event, dict) or event.get("type") != "group.subgroup_created":
@@ -4094,8 +3715,7 @@ def _rules_refresh_topics(force=False):
     merged = dict(RULES_EXPLICIT_TOPICS)
     merged.update(existing)
     merged.update(discovered)
-    # The owner-provided names/IDs are authoritative if discovery reports
-    # stale or differently formatted topic metadata.
+
     merged.update(RULES_EXPLICIT_TOPICS)
     with _rules_state_lock:
         _rules_state["topic_ids"] = merged
@@ -4177,7 +3797,7 @@ def _rules_delete(conversation_id, message, reason, topic_name):
     message_id = message.get("id")
     if not message_id:
         return False
-    # Topic IDs are conversation IDs for the authenticated GroupMe API.
+
     deleted = delete_groupme_message(str(conversation_id), str(message_id))
     if deleted:
         sender_name = str(message.get("name") or "that member")
@@ -4199,17 +3819,14 @@ def _rules_process_user_message(conversation_id, conversation_name, message):
         return
     text_value = str(message.get("text") or "")
 
-    # Rule 1 applies in the main GC and every topic, including admin messages.
     if LINK_FILTER_ENABLED and text_value and has_disallowed_link(text_value):
         _rules_delete(conversation_id, message, "link", conversation_name)
         return
 
-    # Rule 6: no political topics, including abortion discussions.
     if RULES_POLITICS_ENABLED and text_value and _rules_politics_match(text_value):
         _rules_delete(conversation_id, message, "politics", conversation_name)
         return
 
-    # Rule 2: scan every attached image with the selected local HF classifier.
     if RULES_NSFW_ENABLED:
         attachments = message.get("attachments") or []
         for attachment in attachments:
@@ -4251,7 +3868,7 @@ def _rules_record_join_event(message):
             continue
         with _rules_state_lock:
             joins = _rules_state.setdefault("joins", {})
-            # Do not reset an existing join timer for duplicate system events.
+
             joins.setdefault(user_id, {
                 "name": str(user.get("nickname") or user.get("name") or user_id),
                 "joined_at": time.time(),
@@ -4276,7 +3893,7 @@ def _rules_find_rules_message(rules_topic_id):
         for item in messages:
             if str(item.get("id")) == RULES_MESSAGE_ID:
                 return item
-        # Fetch a direct message detail endpoint where supported.
+   
         for token in GROUPME_ADMIN_TOKENS:
             result = groupme_admin_request("GET", f"/groups/{rules_topic_id}/messages/{RULES_MESSAGE_ID}", token=token)
             body = _rules_unwrap(result)
@@ -4327,9 +3944,7 @@ def _rules_check_new_member_acknowledgments():
     if not rules_message:
         print("Rules onboarding: couldn't identify the existing rules post in the Rules topic.")
         return
-    # GroupMe's documented `favorited_by` is the list of users who liked the
-    # message. The group must have its like icon configured as 👍 for this to
-    # represent the requested thumbs-up specifically.
+
     favorited_by = {str(uid) for uid in (rules_message.get("favorited_by") or [])}
     now = time.time()
     changed = False
@@ -4422,10 +4037,9 @@ def _rules_poll_conversation(conversation_id, conversation_name, first_seen=Fals
     _rules_latest_messages[str(conversation_id)] = messages
     seen_map = _rules_state.setdefault("seen", {})
     seen = set(str(item) for item in (seen_map.get(str(conversation_id)) or []))
-    ordered = list(reversed(messages))  # GroupMe returns newest-first.
+    ordered = list(reversed(messages))
     if str(conversation_id) not in seen_map or first_seen:
-        # On first deployment/topic discovery, baseline the history. Do not
-        # retroactively moderate old posts or treat old members as new joins.
+
         seen_map[str(conversation_id)] = [str(item.get("id")) for item in messages if item.get("id")][-1500:]
         _rules_save_state()
         return
@@ -4442,7 +4056,7 @@ def _rules_poll_conversation(conversation_id, conversation_name, first_seen=Fals
             _rules_process_user_message(conversation_id, conversation_name, item)
         seen.add(message_id)
     if newly_seen:
-        # Retain a bounded ID window so the poller does not process messages twice.
+  
         combined = list(seen_map.get(str(conversation_id)) or []) + newly_seen
         seen_map[str(conversation_id)] = combined[-1500:]
         _rules_save_state()
@@ -4456,7 +4070,7 @@ def _rules_poller_loop():
         print("Rules topic poller disabled: set GROUPME_GROUP_ID to the parent GC ID (or RULES_PARENT_GROUP_ID).")
         return
     print(f"Rules poller starting: parent GC {RULES_PARENT_GROUP_ID}; {len(RULES_EXPLICIT_TOPICS)} owner-supplied topics configured.")
-    # First poll establishes baselines; subsequent polls only handle new messages.
+    
     while True:
         try:
             topics = _rules_refresh_topics(force=False)
@@ -4479,9 +4093,6 @@ def _rules_start_poller():
     thread = threading.Thread(target=_rules_poller_loop, name="groupme-rules-poller", daemon=True)
     thread.start()
 
-
-# Add the server rules to Hax's existing AI context without replacing its
-# current personality, history, or response-generation behavior.
 _original_build_messages_for_rules = build_messages
 
 
