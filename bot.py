@@ -5,12 +5,14 @@ import random
 import threading
 import json
 import hmac
+import html
+import secrets
 import requests
 
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 from datetime import datetime, timezone
 from collections import defaultdict, deque
-from flask import Flask, request
+from flask import Flask, request, redirect, make_response
 
 try:
     from zoneinfo import ZoneInfo
@@ -90,6 +92,12 @@ LOCKDOWN_EXEMPT_ADMINS = False
 # Single GroupMe user access token. Keep this value in Render environment variables.
 GROUPME_ADMIN_TOKEN = os.environ.get("GROUPME_ADMIN_TOKEN", "").strip()
 GROUPME_ADMIN_TOKENS = [GROUPME_ADMIN_TOKEN] if GROUPME_ADMIN_TOKEN else []
+
+# GroupMe OAuth 2.0 implicit-flow configuration. The Client ID is public;
+# the access token is never written to disk or printed to logs.
+GROUPME_CLIENT_ID = os.environ.get("GROUPME_CLIENT_ID", "").strip()
+GROUPME_OAUTH_CALLBACK_URL = "https://groupme-bot-h5ll.onrender.com/callback"
+GROUPME_OAUTH_STATE_COOKIE = "hax_groupme_oauth_state"
 
 GROUPME_API_BASE = "https://api.groupme.com/v3"
 
@@ -3290,6 +3298,153 @@ def already_processed(message_id):
     processed_message_ids.add(message_id)
 
     return False
+
+
+def _oauth_html_page(title, message, token=None, account_name=None):
+    '''Render a private, non-cacheable OAuth result page without logging secrets.'''
+    safe_title = html.escape(title)
+    safe_message = html.escape(message)
+    account_line = (
+        f'<p>Authorized GroupMe account: <strong>{html.escape(account_name)}</strong></p>'
+        if account_name else ""
+    )
+    token_panel = ""
+    if token:
+        safe_token = html.escape(token, quote=True)
+        token_panel = f'''
+        <label for="access-token">New GROUPME_ADMIN_TOKEN</label>
+        <textarea id="access-token" readonly spellcheck="false">{safe_token}</textarea>
+        <button id="copy-token" type="button">Copy access token</button>
+        <p class="hint">Copy this value into Render → Environment → GROUPME_ADMIN_TOKEN, then save and redeploy. Do not put it in source code.</p>
+        <script>
+          // Remove the access_token query parameter from the visible address/history.
+          try {{ window.history.replaceState(null, document.title, "/callback"); }} catch (_) {{}}
+          document.getElementById("copy-token").addEventListener("click", async function () {{
+            const field = document.getElementById("access-token");
+            try {{
+              await navigator.clipboard.writeText(field.value);
+              this.textContent = "Copied";
+            }} catch (_) {{
+              field.focus(); field.select();
+              this.textContent = "Select and copy the highlighted token";
+            }}
+          }});
+        </script>'''
+    return f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>{safe_title}</title>
+<style>
+body{{margin:0;background:#09090b;color:#f4f4f5;font:16px system-ui,sans-serif;display:grid;min-height:100vh;place-items:center}}
+main{{width:min(680px,calc(100% - 40px));box-sizing:border-box;background:#18181b;border:1px solid #3f3f46;border-radius:16px;padding:28px}}
+h1{{margin-top:0;color:#fb315b}}p{{line-height:1.55}}textarea{{display:block;box-sizing:border-box;width:100%;min-height:110px;margin:10px 0 14px;padding:12px;background:#09090b;color:#fff;border:1px solid #52525b;border-radius:8px;overflow-wrap:anywhere}}
+button{{background:#c8103e;color:white;border:0;border-radius:8px;padding:12px 16px;font-weight:700;cursor:pointer}}.hint{{color:#a1a1aa;font-size:14px}}
+</style></head><body><main><h1>{safe_title}</h1><p>{safe_message}</p>{account_line}{token_panel}</main></body></html>'''
+
+
+@app.route("/oauth/start", methods=["GET"])
+def groupme_oauth_start():
+    '''Begin GroupMe OAuth implicit authorization flow.'''
+    if not GROUPME_CLIENT_ID:
+        return _oauth_html_page(
+            "OAuth is not configured",
+            "Add GROUPME_CLIENT_ID to the Render environment, then redeploy."
+        ), 503, {"Cache-Control": "no-store"}
+
+    state = secrets.token_urlsafe(32)
+    authorization_url = "https://oauth.groupme.com/oauth/authorize?" + urlencode({
+        "client_id": GROUPME_CLIENT_ID,
+        "state": state,
+    })
+    response = redirect(authorization_url, code=302)
+    response.set_cookie(
+        GROUPME_OAUTH_STATE_COOKIE,
+        state,
+        max_age=600,
+        secure=True,
+        httponly=True,
+        samesite="Lax",
+        path="/callback",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.route("/callback", methods=["GET"])
+def groupme_oauth_callback():
+    '''Verify OAuth response and show token once for manual Render storage.'''
+    returned_state = request.args.get("state", "")
+    expected_state = request.cookies.get(GROUPME_OAUTH_STATE_COOKIE, "")
+    access_token = request.args.get("access_token", "").strip()
+
+    response_headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+    }
+
+    if not expected_state or not returned_state or not hmac.compare_digest(expected_state, returned_state):
+        response = make_response(_oauth_html_page(
+            "Authorization could not be verified",
+            "The OAuth state check failed or expired. Start again at /oauth/start."
+        ), 400)
+        response.delete_cookie(GROUPME_OAUTH_STATE_COOKIE, path="/callback")
+        response.headers.update(response_headers)
+        return response
+
+    if not access_token:
+        response = make_response(_oauth_html_page(
+            "No access token received",
+            "GroupMe did not return an access token. Start the authorization process again."
+        ), 400)
+        response.delete_cookie(GROUPME_OAUTH_STATE_COOKIE, path="/callback")
+        response.headers.update(response_headers)
+        return response
+
+    # Verify the credential against GroupMe's authenticated-user endpoint.
+    try:
+        check = requests.get(
+            GROUPME_API_BASE + "/users/me",
+            headers={"X-Access-Token": access_token, "Accept": "application/json"},
+            timeout=12,
+        )
+    except requests.exceptions.RequestException:
+        response = make_response(_oauth_html_page(
+            "Could not verify the token",
+            "GroupMe could not be reached. Nothing was saved. Please retry."
+        ), 502)
+        response.delete_cookie(GROUPME_OAUTH_STATE_COOKIE, path="/callback")
+        response.headers.update(response_headers)
+        return response
+
+    if check.status_code != 200:
+        response = make_response(_oauth_html_page(
+            "GroupMe rejected the token",
+            f"GroupMe returned HTTP {check.status_code}. The token was not accepted. Start authorization again."
+        ), 401)
+        response.delete_cookie(GROUPME_OAUTH_STATE_COOKIE, path="/callback")
+        response.headers.update(response_headers)
+        return response
+
+    try:
+        payload = check.json() or {}
+        account = payload.get("response") or {}
+        account_name = account.get("name") or "your GroupMe account"
+    except (ValueError, AttributeError):
+        account_name = "your GroupMe account"
+
+    # Never log the token, response URL, or request query string.
+    response = make_response(_oauth_html_page(
+        "GroupMe authorization successful",
+        "Your new access token was verified. Copy it below and add it to Render as GROUPME_ADMIN_TOKEN.",
+        token=access_token,
+        account_name=account_name,
+    ), 200)
+    response.delete_cookie(GROUPME_OAUTH_STATE_COOKIE, path="/callback")
+    response.headers.update(response_headers)
+    return response
 
 
 @app.route("/", methods=["GET", "HEAD"])
