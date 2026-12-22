@@ -79,22 +79,15 @@ TRIGGER_NAMES = [
 MUTE_DEFAULT_MINUTES = 30
 MUTE_MAX_MINUTES = 240
 
-# "hax lockdown sequence <time>"  -> default 5 min, clamped to 5..240
 LOCKDOWN_DEFAULT_MINUTES = 5
 LOCKDOWN_MIN_MINUTES = 5
 LOCKDOWN_MAX_MINUTES = 240
 
-# During a lockdown only the main dev (GROUPME_ADMIN_TOKEN) is listened to and
-# everybody else (admins included) is silenced. Set this to True to let every
-# admin stay active during a lockdown too.
 LOCKDOWN_EXEMPT_ADMINS = False
 
-# Single GroupMe user access token. Keep this value in Render environment variables.
 GROUPME_ADMIN_TOKEN = os.environ.get("GROUPME_ADMIN_TOKEN", "").strip()
 GROUPME_ADMIN_TOKENS = [GROUPME_ADMIN_TOKEN] if GROUPME_ADMIN_TOKEN else []
 
-# GroupMe OAuth 2.0 implicit-flow configuration. The Client ID is public;
-# the access token is never written to disk or printed to logs.
 GROUPME_CLIENT_ID = os.environ.get("GROUPME_CLIENT_ID", "").strip()
 GROUPME_OAUTH_CALLBACK_URL = "https://groupme-bot-h5ll.onrender.com/callback"
 GROUPME_OAUTH_STATE_COOKIE = "hax_groupme_oauth_state"
@@ -107,8 +100,6 @@ MODERATION_STATE_FILE = os.environ.get(
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
-# Optional: your group chat's ID. Normally Hax reads it from each incoming
-# message, so this is only a fallback if a message ever arrives without one.
 GROUPME_GROUP_ID = os.environ.get("GROUPME_GROUP_ID", "").strip()
 
 ACCOUNT_RECHECK_SECONDS = 6 * 3600
@@ -196,7 +187,6 @@ def load_moderation_state():
             except (TypeError, ValueError):
                 saved_until = 0.0
 
-            # lockdowns are timed now; only resume one that hasn't run out yet
             if loaded.get("lockdown") and saved_until > time.time():
                 lockdown_active = True
                 lockdown_until = saved_until
@@ -3403,7 +3393,6 @@ def groupme_oauth_callback():
         response.headers.update(response_headers)
         return response
 
-    # Verify the credential against GroupMe's authenticated-user endpoint.
     try:
         check = requests.get(
             GROUPME_API_BASE + "/users/me",
@@ -3435,7 +3424,6 @@ def groupme_oauth_callback():
     except (ValueError, AttributeError):
         account_name = "your GroupMe account"
 
-    # Never log the token, response URL, or request query string.
     response = make_response(_oauth_html_page(
         "GroupMe authorization successful",
         "Your new access token was verified. Copy it below and add it to Render as GROUPME_ADMIN_TOKEN.",
@@ -3680,10 +3668,6 @@ print("Lockdown: "
       + ", link filter " + ("ON" if LINK_FILTER_ENABLED else "off") + ".")
 
 
-# ---------------------------------------------------------------------------
-# ADDITIVE SERVER-RULE ENFORCEMENT FOR THE MAIN GC AND EVERY GROUPME TOPIC
-# Existing bot features above are intentionally left in place.
-# ---------------------------------------------------------------------------
 
 RULES_PARENT_GROUP_ID = os.environ.get("RULES_PARENT_GROUP_ID", GROUPME_GROUP_ID).strip()
 RULES_STATE_FILE = os.environ.get("RULES_STATE_FILE", "rules_enforcement_state.json").strip()
@@ -3693,8 +3677,6 @@ RULES_FIRST_REMINDER_SECONDS = max(60, int(os.environ.get("RULES_FIRST_REMINDER_
 RULES_REPEAT_REMINDER_SECONDS = max(300, int(os.environ.get("RULES_REPEAT_REMINDER_SECONDS", "1800")))
 RULES_TOPIC_ID = os.environ.get("RULES_TOPIC_ID", "").strip()
 
-# Explicit topic IDs supplied by the GC owner. These are used even if
-# GroupMe's undocumented /subgroups discovery endpoint returns nothing.
 RULES_EXPLICIT_TOPICS = {
     "119221904": "Bot Behavior and commands",
     "114580368": "Introduce Yourself",
@@ -3737,7 +3719,6 @@ RULES_NSFW_MODEL = os.environ.get("NSFW_MODEL_NAME", "Falconsai/nsfw_image_detec
 RULES_NSFW_ENABLED = os.environ.get("NSFW_SCAN_ENABLED", "on").strip().lower() not in ("0", "off", "false", "no")
 RULES_POLITICS_ENABLED = os.environ.get("POLITICAL_FILTER", "on").strip().lower() not in ("0", "off", "false", "no")
 
-# Phrase-oriented checks avoid a few obvious substring false positives.
 RULES_POLITICAL_TERMS = (
     "politics", "political", "abortion", "pro-life", "pro life", "pro-choice", "pro choice",
     "democrat", "democrats", "republican", "republicans", "election", "elections",
@@ -3748,10 +3729,10 @@ RULES_POLITICAL_TERMS = (
 
 _rules_state_lock = threading.RLock()
 _rules_state = {
-    "seen": {},                 # conversation_id -> bounded list of seen message IDs
-    "joins": {},                # user_id -> join/reminder/ack state
+    "seen": {},
+    "joins": {},
     "rules_message_id": RULES_MESSAGE_ID or None,
-    "topic_ids": {},            # topic_id -> topic name
+    "topic_ids": {},
     "last_topic_refresh": 0,
     "notice_times": {},
 }
@@ -3845,8 +3826,6 @@ def _rules_extract_topics(parent_id):
         if topics:
             break
 
-    # The parent message history also records topic-creation events. This is
-    # a fallback if GroupMe's undocumented subgroup listing is unavailable.
     for msg in _rules_fetch_messages(parent_id, 100):
         event = msg.get("event") if isinstance(msg, dict) else None
         if not isinstance(event, dict) or event.get("type") != "group.subgroup_created":
@@ -3873,8 +3852,6 @@ def _rules_refresh_topics(force=False):
     merged = dict(RULES_EXPLICIT_TOPICS)
     merged.update(existing)
     merged.update(discovered)
-    # The owner-provided names/IDs are authoritative if discovery reports
-    # stale or differently formatted topic metadata.
     merged.update(RULES_EXPLICIT_TOPICS)
     with _rules_state_lock:
         _rules_state["topic_ids"] = merged
@@ -3956,7 +3933,6 @@ def _rules_delete(conversation_id, message, reason, topic_name):
     message_id = message.get("id")
     if not message_id:
         return False
-    # Topic IDs are conversation IDs for the authenticated GroupMe API.
     deleted = delete_groupme_message(str(conversation_id), str(message_id))
     if deleted:
         sender_name = str(message.get("name") or "that member")
@@ -3978,17 +3954,14 @@ def _rules_process_user_message(conversation_id, conversation_name, message):
         return
     text_value = str(message.get("text") or "")
 
-    # Rule 1 applies in the main GC and every topic, including admin messages.
     if LINK_FILTER_ENABLED and text_value and has_disallowed_link(text_value):
         _rules_delete(conversation_id, message, "link", conversation_name)
         return
 
-    # Rule 6: no political topics, including abortion discussions.
     if RULES_POLITICS_ENABLED and text_value and _rules_politics_match(text_value):
         _rules_delete(conversation_id, message, "politics", conversation_name)
         return
 
-    # Rule 2: scan every attached image with the selected local HF classifier.
     if RULES_NSFW_ENABLED:
         attachments = message.get("attachments") or []
         for attachment in attachments:
@@ -4030,7 +4003,6 @@ def _rules_record_join_event(message):
             continue
         with _rules_state_lock:
             joins = _rules_state.setdefault("joins", {})
-            # Do not reset an existing join timer for duplicate system events.
             joins.setdefault(user_id, {
                 "name": str(user.get("nickname") or user.get("name") or user_id),
                 "joined_at": time.time(),
@@ -4055,7 +4027,6 @@ def _rules_find_rules_message(rules_topic_id):
         for item in messages:
             if str(item.get("id")) == RULES_MESSAGE_ID:
                 return item
-        # Fetch a direct message detail endpoint where supported.
         for token in GROUPME_ADMIN_TOKENS:
             result = groupme_admin_request("GET", f"/groups/{rules_topic_id}/messages/{RULES_MESSAGE_ID}", token=token)
             body = _rules_unwrap(result)
@@ -4093,57 +4064,6 @@ def _rules_find_rules_message(rules_topic_id):
     return selected
 
 
-def _rules_check_new_member_acknowledgments():
-    parent_id = RULES_PARENT_GROUP_ID
-    if not parent_id:
-        return
-    topics = _rules_refresh_topics()
-    rules_topic_id = _rules_find_rules_topic(topics)
-    if not rules_topic_id:
-        print("Rules onboarding: couldn't find a topic named Rules; set RULES_TOPIC_ID is not supported here, check RULES_TOPIC_NAMES.")
-        return
-    rules_message = _rules_find_rules_message(rules_topic_id)
-    if not rules_message:
-        print("Rules onboarding: couldn't identify the existing rules post in the Rules topic.")
-        return
-    # GroupMe's documented `favorited_by` is the list of users who liked the
-    # message. The group must have its like icon configured as 👍 for this to
-    # represent the requested thumbs-up specifically.
-    favorited_by = {str(uid) for uid in (rules_message.get("favorited_by") or [])}
-    now = time.time()
-    changed = False
-    with _rules_state_lock:
-        joins = _rules_state.setdefault("joins", {})
-        pending = list(joins.items())
-    for user_id, record in pending:
-        if not isinstance(record, dict) or record.get("acknowledged"):
-            continue
-        if user_id in favorited_by:
-            with _rules_state_lock:
-                current = _rules_state["joins"].get(user_id)
-                if current:
-                    current["acknowledged"] = True
-                    current["acknowledged_at"] = now
-                    changed = True
-            continue
-        joined_at = float(record.get("joined_at") or now)
-        last_reminder = float(record.get("last_reminder") or 0)
-        if now - joined_at < RULES_FIRST_REMINDER_SECONDS:
-            continue
-        if last_reminder and now - last_reminder < RULES_REPEAT_REMINDER_SECONDS:
-            continue
-        member_name = str(record.get("name") or user_id)
-        send_groupme(
-            f"👋 @{member_name} please read the Rules topic and like the rules message with 👍. "
-            "Hax will keep reminding you until you've acknowledged it."
-        )
-        with _rules_state_lock:
-            current = _rules_state["joins"].get(user_id)
-            if current:
-                current["last_reminder"] = now
-                changed = True
-    if changed:
-        _rules_save_state()
 
 
 def _rules_send_topic_message(conversation_id, message_text):
@@ -4201,10 +4121,8 @@ def _rules_poll_conversation(conversation_id, conversation_name, first_seen=Fals
     _rules_latest_messages[str(conversation_id)] = messages
     seen_map = _rules_state.setdefault("seen", {})
     seen = set(str(item) for item in (seen_map.get(str(conversation_id)) or []))
-    ordered = list(reversed(messages))  # GroupMe returns newest-first.
+    ordered = list(reversed(messages))
     if str(conversation_id) not in seen_map or first_seen:
-        # On first deployment/topic discovery, baseline the history. Do not
-        # retroactively moderate old posts or treat old members as new joins.
         seen_map[str(conversation_id)] = [str(item.get("id")) for item in messages if item.get("id")][-1500:]
         _rules_save_state()
         return
@@ -4221,7 +4139,6 @@ def _rules_poll_conversation(conversation_id, conversation_name, first_seen=Fals
             _rules_process_user_message(conversation_id, conversation_name, item)
         seen.add(message_id)
     if newly_seen:
-        # Retain a bounded ID window so the poller does not process messages twice.
         combined = list(seen_map.get(str(conversation_id)) or []) + newly_seen
         seen_map[str(conversation_id)] = combined[-1500:]
         _rules_save_state()
@@ -4235,7 +4152,6 @@ def _rules_poller_loop():
         print("Rules topic poller disabled: set GROUPME_GROUP_ID to the parent GC ID (or RULES_PARENT_GROUP_ID).")
         return
     print(f"Rules poller starting: parent GC {RULES_PARENT_GROUP_ID}; {len(RULES_EXPLICIT_TOPICS)} owner-supplied topics configured.")
-    # First poll establishes baselines; subsequent polls only handle new messages.
     while True:
         try:
             topics = _rules_refresh_topics(force=False)
@@ -4244,7 +4160,6 @@ def _rules_poller_loop():
             for topic_id, topic_name in list(topics.items()):
                 print(f"Rules poller: checking topic '{topic_name}' ({topic_id}).")
                 _rules_poll_conversation(topic_id, topic_name)
-            _rules_check_new_member_acknowledgments()
         except Exception as error:
             print("Rules poller error:", repr(error))
         time.sleep(RULES_POLL_SECONDS)
@@ -4259,8 +4174,6 @@ def _rules_start_poller():
     thread.start()
 
 
-# Add the server rules to Hax's existing AI context without replacing its
-# current personality, history, or response-generation behavior.
 _original_build_messages_for_rules = build_messages
 
 
