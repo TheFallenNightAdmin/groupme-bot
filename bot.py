@@ -22,7 +22,7 @@ except ImportError:
 app = Flask(__name__)
 
 
-BOT_ID = "2e1a4b02f855d6fe0e6bc8536f"
+BOT_ID = "6d565443490b4bc5bf6257c106"
 
 USE_AI = os.environ.get("USE_AI", "").strip().lower() in ("1", "true", "yes")
 
@@ -3122,11 +3122,30 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
         send_groupme(str(target_name))
         return True
 
+    target_id = str(target_id)
     target_name = clean_display_name(target_name)
 
-    if target_id in get_protected_user_ids(group_key):
-        send_groupme("i can't silence or kick the dev or a group admin.")
+    # If we can't tell who the dev is, don't risk silencing or kicking them.
+    if not owner_id:
+        send_groupme("i can't confirm who the dev is right now, try again in a minute.")
         return True
+
+    is_dev = str(sender_id) == owner_id
+
+    if target_id == owner_id:
+        send_groupme("nobody can silence or kick the dev.")
+        return True
+
+    target_is_admin = target_id in get_group_admin_ids(group_key)
+
+    if target_is_admin:
+        if action == "kick":
+            send_groupme("i can't kick a group admin.")
+            return True
+
+        if not is_dev:
+            send_groupme("only the dev can silence or unsilence an admin.")
+            return True
 
     if action == "kick":
         group = fetch_group(group_key)
