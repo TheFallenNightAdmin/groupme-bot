@@ -5,6 +5,7 @@ import random
 import threading
 import json
 import hmac
+import netrc  # load before any threads start; a lazy import hung a worker
 import html
 import secrets
 import requests
