@@ -22,7 +22,7 @@ except ImportError:
 app = Flask(__name__)
 
 
-BOT_ID = "6d565443490b4bc5bf6257c106"
+BOT_ID = "b14e39984e6dd27491f5c717d2"
 
 USE_AI = os.environ.get("USE_AI", "").strip().lower() in ("1", "true", "yes")
 
@@ -47,10 +47,10 @@ MAX_REPLY_DELAY = 4.0
 ROOM_HISTORY_LIMIT = 35
 USER_HISTORY_LIMIT = 20
 
-BASE_REPLY_CHANCE = 0.30
-QUESTION_REPLY_CHANCE = 0.50
-GREETING_REPLY_CHANCE = 0.70
-FOLLOWUP_REPLY_CHANCE = 0.65
+BASE_REPLY_CHANCE = 0.08
+QUESTION_REPLY_CHANCE = 0.25
+GREETING_REPLY_CHANCE = 0.50
+FOLLOWUP_REPLY_CHANCE = 0.50
 ANSWER_REPLY_CHANCE = 0.90
 FOLLOWUP_WINDOW = 60
 ANSWER_WINDOW = 90
@@ -58,10 +58,10 @@ ANSWER_WINDOW = 90
 MIN_SECONDS_BETWEEN_REPLIES = 12
 MAX_REPLIES_PER_10_MIN = 12
 
-VARIANT_CHANCE = 0.35
+VARIANT_CHANCE = 0.10
 
-ECHO_CHANCE = 0.22
-CALLBACK_CHANCE = 0.08
+ECHO_CHANCE = 0.03
+CALLBACK_CHANCE = 0.0
 LATE_NIGHT_CHANCE = 0.12
 
 TRIGGER_NAMES = [
@@ -100,7 +100,7 @@ MODERATION_STATE_FILE = os.environ.get(
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
-GROUPME_GROUP_ID = os.environ.get("GROUPME_GROUP_ID", "").strip()
+GROUPME_GROUP_ID = "114578846"  # average gc
 
 ACCOUNT_RECHECK_SECONDS = 6 * 3600
 ACCOUNT_RETRY_SECONDS = 60
@@ -139,6 +139,8 @@ PERSONALITY:
 - Dramatic when something ridiculous happens.
 - Playful and comfortable joking around.
 - Occasionally sweet and supportive.
+- Call people by their first name now and then, not in every message.
+- Answer what they actually said. Don't force jokes or repeat yourself.
 
 HOW YOU TEXT:
 - Mostly lowercase, casual spelling, natural texting.
@@ -1907,9 +1909,11 @@ those these other another being doing having getting
 
 
 def first_name(sender_name):
-    token = (sender_name or "").split(" ")[0]
-    cleaned = "".join(c for c in token if c.isalpha())[:12]
-    return cleaned or "bro"
+    for token in (sender_name or "").split():
+        cleaned = "".join(c for c in token if c.isalpha())[:12]
+        if cleaned:
+            return cleaned
+    return "bro"
 
 
 def extract_keyword(text):
@@ -2173,6 +2177,36 @@ def smart_reply(message, sender_name, category=None, awaiting=False):
     return style_reply(reply, message, mood_now)
 
 
+
+
+NICKNAME_FILE = "nicknames.json"
+CALL_ME_PATTERN = re.compile(r"^hax\s+call\s+me\s+([^\W\d_]{2,12})\s*$", re.IGNORECASE)
+
+try:
+    with open(NICKNAME_FILE, "r", encoding="utf-8") as handle:
+        nicknames = json.load(handle)
+except (OSError, ValueError):
+    nicknames = {}
+
+
+def save_nickname(sender_id, name):
+    with state_lock:
+        nicknames[sender_id] = name
+        try:
+            with open(NICKNAME_FILE, "w", encoding="utf-8") as handle:
+                json.dump(nicknames, handle, ensure_ascii=False)
+        except OSError as error:
+            print("Could not save nickname:", repr(error))
+
+
+def add_name(reply, sender_name, direct):
+    """Use the person's name when they talk to Hax, sometimes otherwise."""
+    name = first_name(sender_name)
+    if name == "bro" or name.lower() in reply.lower():
+        return reply
+    if not direct and random.random() > 0.25:
+        return reply
+    return f"{reply} {name.lower()}"
 
 
 def should_reply(message, sender_id, category, trigger, serious, awaiting, now):
@@ -3505,6 +3539,12 @@ def handle_webhook():
     message_id = data.get("id")
     group_id = str(data.get("group_id") or data.get("conversation_id") or GROUPME_GROUP_ID or "")
 
+    # Only react to the main GC. Replies always post through BOT_ID's group,
+    # so messages from anywhere else must be ignored.
+    if GROUPME_GROUP_ID and group_id != GROUPME_GROUP_ID:
+        print(f"Ignored a message from another chat ({group_id}).")
+        return "", 200
+
     with state_lock:
         if already_processed(message_id):
             print("Duplicate message ignored.")
@@ -3610,6 +3650,7 @@ def handle_webhook():
         return "", 200
 
     serious = is_serious(message)
+    display_name = nicknames.get(sender_id, sender_name)
 
     with state_lock:
         currently_muted = time.time() < muted_until
@@ -3624,6 +3665,16 @@ def handle_webhook():
 
     now = time.time()
     trigger = has_trigger_name(message)
+
+    wanted = CALL_ME_PATTERN.match(message)
+    if wanted:
+        save_nickname(sender_id, wanted.group(1))
+        send_groupme(f"bet, ill call you {wanted.group(1)}")
+        return "", 200
+
+    # Don't butt in when someone is tagging another person.
+    if not trigger and not serious and extract_mentioned_user_ids(data):
+        return "", 200
 
     with state_lock:
         asked_at = awaiting_answer.get(sender_id)
@@ -3652,13 +3703,16 @@ def handle_webhook():
 
     if USE_AI and not serious:
         with state_lock:
-            ai_messages = build_messages(sender_id, sender_name)
+            ai_messages = build_messages(sender_id, display_name)
 
         reply = get_ai_reply(ai_messages)
 
     if not reply:
         with state_lock:
-            reply = smart_reply(message, sender_name, category, awaiting)
+            reply = smart_reply(message, display_name, category, awaiting)
+
+        if reply and not serious:
+            reply = add_name(reply, display_name, trigger)
 
     if not reply:
         return "", 200
@@ -3695,7 +3749,7 @@ print("Lockdown: "
 
 
 
-RULES_PARENT_GROUP_ID = os.environ.get("RULES_PARENT_GROUP_ID", GROUPME_GROUP_ID).strip()
+RULES_PARENT_GROUP_ID = GROUPME_GROUP_ID
 RULES_STATE_FILE = os.environ.get("RULES_STATE_FILE", "rules_enforcement_state.json").strip()
 RULES_POLL_SECONDS = max(30, int(os.environ.get("RULES_POLL_SECONDS", "60")))
 RULES_TOPIC_REFRESH_SECONDS = max(60, int(os.environ.get("RULES_TOPIC_REFRESH_SECONDS", "300")))
