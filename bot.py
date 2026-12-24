@@ -2404,6 +2404,9 @@ _account_ids = {}
 _account_failed_at = {}
 
 
+_rate_limited_until = 0.0
+
+
 def groupme_admin_request(method, path, token=None, **kwargs):
     """Call GroupMe with an admin token. The token is never printed."""
     token = token or GROUPME_ADMIN_TOKEN
@@ -2424,6 +2427,10 @@ def groupme_admin_request(method, path, token=None, **kwargs):
             timeout=12,
             **kwargs
         )
+
+        if response.status_code == 429:
+            global _rate_limited_until
+            _rate_limited_until = time.time() + 60
 
         if response.status_code not in (200, 201, 202, 204):
             print(f"GroupMe moderation API error: {response.status_code} {response.text[:300]}")
@@ -3690,7 +3697,7 @@ print("Lockdown: "
 
 RULES_PARENT_GROUP_ID = os.environ.get("RULES_PARENT_GROUP_ID", GROUPME_GROUP_ID).strip()
 RULES_STATE_FILE = os.environ.get("RULES_STATE_FILE", "rules_enforcement_state.json").strip()
-RULES_POLL_SECONDS = max(8, int(os.environ.get("RULES_POLL_SECONDS", "12")))
+RULES_POLL_SECONDS = max(30, int(os.environ.get("RULES_POLL_SECONDS", "60")))
 RULES_TOPIC_REFRESH_SECONDS = max(60, int(os.environ.get("RULES_TOPIC_REFRESH_SECONDS", "300")))
 RULES_FIRST_REMINDER_SECONDS = max(60, int(os.environ.get("RULES_FIRST_REMINDER_SECONDS", "300")))
 RULES_REPEAT_REMINDER_SECONDS = max(300, int(os.environ.get("RULES_REPEAT_REMINDER_SECONDS", "1800")))
@@ -4163,6 +4170,11 @@ def _rules_poll_conversation(conversation_id, conversation_name, first_seen=Fals
         _rules_save_state()
 
 
+def _rules_pace():
+    """Space out poller requests, and wait longer after a 429."""
+    time.sleep(max(1.5, _rate_limited_until - time.time()))
+
+
 def _rules_poller_loop():
     if not GROUPME_ADMIN_TOKENS:
         print("Rules topic poller disabled: GROUPME_ADMIN_TOKEN is required.")
@@ -4177,6 +4189,7 @@ def _rules_poller_loop():
             print(f"Rules poller cycle: checking main GC and {len(topics)} topics.")
             _rules_poll_conversation(RULES_PARENT_GROUP_ID, "Main GC")
             for topic_id, topic_name in list(topics.items()):
+                _rules_pace()
                 print(f"Rules poller: checking topic '{topic_name}' ({topic_id}).")
                 _rules_poll_conversation(topic_id, topic_name)
         except Exception as error:
